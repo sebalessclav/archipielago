@@ -1,0 +1,24 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+
+# Binary model cartridges (large weights)
+models/*.dwc
+models/*.pt
+models/*.safetensors
+models/*.bin
+
+# Python cache & local virtualenvs
+__pycache__/
+*.py[cod]
+.venv/
+
+# Benchmark scratch outputs
+*.log
+*.tmp
+
+# OS / IDE files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

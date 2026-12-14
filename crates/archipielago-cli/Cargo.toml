@@ -1,0 +1,14 @@
+[package]
+name = "archipielago-cli"
+version = "0.2.0"
+edition = "2021"
+
+[[bin]]
+name = "archipielago"
+path = "src/main.rs"
+
+[dependencies]
+archipielago-format = { path = "../archipielago-format" }
+archipielago-hal = { path = "../archipielago-hal" }
+archipielago-tok = { path = "../archipielago-tok" }
+archipielago-core = { path = "../archipielago-core" }

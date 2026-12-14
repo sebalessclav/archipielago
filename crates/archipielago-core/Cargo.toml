@@ -1,0 +1,8 @@
+[package]
+name = "archipielago-core"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+archipielago-format = { path = "../archipielago-format" }
+archipielago-hal = { path = "../archipielago-hal" }
