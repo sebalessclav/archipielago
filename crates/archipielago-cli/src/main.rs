@@ -1,3 +1,4 @@
+mod chat;
 mod server;
 
 use archipielago_core::{
@@ -222,7 +223,12 @@ fn main() {
             }
             "complete" => {
                 let tok = BpeTokenizer::from_tok1_bytes(cart.tokenizer_bytes().unwrap()).unwrap();
-                let mut pids = vec![BOS_ID];
+                let is_gqa = cart.header.config.layer_types.contains(&3);
+                let eos_id = tok
+                    .special_id("<|im_end|>")
+                    .or_else(|| tok.special_id("<|endoftext|>"))
+                    .unwrap_or(EOS_ID);
+                let mut pids = if is_gqa { Vec::new() } else { vec![BOS_ID] };
                 pids.extend(tok.encode(&prompt_arg));
                 print!("{prompt_arg}");
                 let mut stdout = io::stdout();
@@ -235,13 +241,13 @@ fn main() {
                 let pre_ms = t_pre.elapsed().as_secs_f64() * 1000.0;
                 let t_dec = Instant::now();
                 let mut out_ids = Vec::with_capacity(max_new);
-                if cur != EOS_ID {
+                if cur != eos_id {
                     out_ids.push(cur);
                     print!("{}", tok.decode(&[cur]));
                     let _ = stdout.flush();
                     for _ in 1..max_new {
                         cur = gpu.step_token_argmax(cur, true);
-                        if cur == EOS_ID { break; }
+                        if cur == eos_id { break; }
                         out_ids.push(cur);
                         print!("{}", tok.decode(&[cur]));
                         let _ = stdout.flush();
@@ -415,7 +421,12 @@ fn main() {
         }
         "complete" => {
             let tok = BpeTokenizer::from_tok1_bytes(cart.tokenizer_bytes().unwrap()).unwrap();
-            let mut pids = vec![BOS_ID];
+            let is_gqa = cfg.layer_types.contains(&3);
+            let eos_id = tok
+                .special_id("<|im_end|>")
+                .or_else(|| tok.special_id("<|endoftext|>"))
+                .unwrap_or(EOS_ID);
+            let mut pids = if is_gqa { Vec::new() } else { vec![BOS_ID] };
             pids.extend(tok.encode(&prompt_arg));
             let mut st = LraState::new(cfg);
             let mut sc = Scratch::new(cfg);
@@ -423,7 +434,7 @@ fn main() {
             let mut stdout = io::stdout();
             let _ = stdout.flush();
             let (out_ids, stats) = engine
-                .generate_stream(&pids, &mut st, &mut sc, max_new, EOS_ID, sampler_cfg, |tid| {
+                .generate_stream(&pids, &mut st, &mut sc, max_new, eos_id, sampler_cfg, |tid| {
                     print!("{}", tok.decode(&[tid]));
                     let _ = stdout.flush();
                     true

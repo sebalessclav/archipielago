@@ -241,7 +241,7 @@ __kernel void gemv_i8_head_4row(
     int m,
     int k
 ) {
-    __local float lx[512];
+    __local float lx[1024];
     __local float lacc[64];
     int base_o = get_group_id(0) * 4;
     int lid = get_local_id(0); // 0..63 -> 4 sub-groups of 16 threads
@@ -749,6 +749,331 @@ __kernel void argmax_f32(__global const float* logits, __global int* out_idx, in
     }
     if (lid == 0) out_idx[0] = lidx[0];
 }
+
+// ==================== GQA TRANSFORMER (QWEN2.5 / LLAMA / MISTRAL) ====================
+__kernel void gqa_rope_kv_write(
+    __global const float* k_in,
+    __global const float* v_in,
+    __global const float* cos_tab,
+    __global const float* sin_tab,
+    __global float* k_cache,
+    __global float* v_cache,
+    __global const int* meta,
+    int n_kv,
+    int hd,
+    int max_ctx
+) {
+    int gid = get_global_id(0);
+    int total = n_kv * hd;
+    if (gid >= total) return;
+    int kh = gid / hd;
+    int j = gid - kh * hd;
+    int half_d = hd >> 1;
+    int pos = meta[0];
+    if (pos >= max_ctx) pos = max_ctx - 1;
+    int c_off = (kh * max_ctx + pos) * hd + j;
+    v_cache[c_off] = v_in[gid];
+    int base = kh * hd;
+    if (j < half_d) {
+        float x0 = k_in[base + j];
+        float x1 = k_in[base + half_d + j];
+        float c = cos_tab[pos * half_d + j];
+        float s = sin_tab[pos * half_d + j];
+        k_cache[c_off] = x0 * c - x1 * s;
+    } else {
+        int jj = j - half_d;
+        float x0 = k_in[base + jj];
+        float x1 = k_in[base + half_d + jj];
+        float c = cos_tab[pos * half_d + jj];
+        float s = sin_tab[pos * half_d + jj];
+        k_cache[c_off] = x0 * s + x1 * c;
+    }
+}
+
+__kernel void gqa_attn_heads(
+    __global const float* q_in,
+    __global const float* cos_tab,
+    __global const float* sin_tab,
+    __global const float* k_cache,
+    __global const float* v_cache,
+    __global const int* meta,
+    __global float* y_out,
+    int n_q,
+    int n_kv,
+    int hd,
+    int max_ctx
+) {
+    __local float qh[128];
+    __local float scores[2048];
+    __local float lred[64];
+    int h = get_group_id(0);
+    int lid = get_local_id(0);
+    if (h >= n_q) return;
+    int half_d = hd >> 1;
+    int pos = meta[0];
+    if (pos >= max_ctx) pos = max_ctx - 1;
+    int seq_len = pos + 1;
+    int group = n_q / n_kv;
+    int kh = h / (group > 0 ? group : 1);
+
+    int qbase = h * hd;
+    for (int j = lid; j < half_d; j += 64) {
+        float x0 = q_in[qbase + j];
+        float x1 = q_in[qbase + half_d + j];
+        float c = cos_tab[pos * half_d + j];
+        float s = sin_tab[pos * half_d + j];
+        qh[j] = x0 * c - x1 * s;
+        qh[half_d + j] = x0 * s + x1 * c;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    float inv_sqrt_d = rsqrt((float)hd);
+    int kc_base = kh * max_ctx * hd;
+    float local_max = -1e30f;
+    for (int t = lid; t < seq_len; t += 64) {
+        __global const float* kt = k_cache + kc_base + t * hd;
+        float dot = 0.0f;
+        for (int j = 0; j < hd; j++) dot += qh[j] * kt[j];
+        float sv = dot * inv_sqrt_d;
+        scores[t] = sv;
+        if (sv > local_max) local_max = sv;
+    }
+    lred[lid] = local_max;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (int off = 32; off > 0; off >>= 1) {
+        if (lid < off && lred[lid + off] > lred[lid]) lred[lid] = lred[lid + off];
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    float max_s = lred[0];
+
+    float local_sum = 0.0f;
+    for (int t = lid; t < seq_len; t += 64) {
+        float e = exp(scores[t] - max_s);
+        scores[t] = e;
+        local_sum += e;
+    }
+    lred[lid] = local_sum;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (int off = 32; off > 0; off >>= 1) {
+        if (lid < off) lred[lid] += lred[lid + off];
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    float inv_e = 1.0f / (lred[0] + 1e-9f);
+
+    for (int j = lid; j < hd; j += 64) {
+        float acc = 0.0f;
+        for (int t = 0; t < seq_len; t++) {
+            acc += (scores[t] * inv_e) * v_cache[kc_base + t * hd + j];
+        }
+        y_out[h * hd + j] = acc;
+    }
+}
+
+__kernel void gqa_meta_step(__global int* meta, int max_ctx) {
+    int p = meta[0] + 1;
+    if (p >= max_ctx) p = max_ctx - 1;
+    meta[0] = p;
+}
+
+// ==================== Q4_0 GPU KERNELS (16 bytes + 1 float scale per 32 weights) ====================
+inline float dot_q4_coop(
+    __global const uchar* row_q,
+    __global const float* row_s,
+    __global const float* x,
+    int k,
+    int lid,
+    __local float* lacc
+) {
+    int nb = k >> 5;
+    int total_bytes = nb << 4;
+    float acc = 0.0f;
+    for (int idx = lid; idx < total_bytes; idx += 32) {
+        int b = idx >> 4;
+        int j = idx & 15;
+        uchar byte = row_q[idx];
+        float sc = row_s[b];
+        int base = b << 5;
+        float lo = (float)((int)(byte & 0x0Fu) - 8);
+        float hi = (float)((int)((byte >> 4) & 0x0Fu) - 8);
+        acc += (lo * x[base + j] + hi * x[base + 16 + j]) * sc;
+    }
+    lacc[lid] = acc;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (lid < 16) lacc[lid] += lacc[lid + 16];
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (lid < 8)  lacc[lid] += lacc[lid + 8];
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (lid < 4)  lacc[lid] += lacc[lid + 4];
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (lid < 2)  lacc[lid] += lacc[lid + 2];
+    barrier(CLK_LOCAL_MEM_FENCE);
+    return lacc[0] + lacc[1];
+}
+
+__kernel void gemv_q4_coop(
+    __global const uchar* q,
+    __global const float* s,
+    __global const float* bias,
+    int has_bias,
+    int add_residual,
+    __global const float* x,
+    __global float* y,
+    int m,
+    int k
+) {
+    __local float lacc[32];
+    int o = get_group_id(0);
+    int lid = get_local_id(0);
+    if (o >= m) return;
+    int nb = k >> 5;
+    float v = dot_q4_coop(q + (long)o * (nb << 4), s + (long)o * nb, x, k, lid, lacc);
+    if (lid == 0) {
+        if (has_bias) v += bias[o];
+        if (add_residual) y[o] += v; else y[o] = v;
+    }
+}
+
+__kernel void gemv_q4_silu_coop(
+    __global const uchar* q, __global const float* s, __global const float* bias,
+    __global const float* x, __global float* y, int m, int k
+) {
+    __local float lacc[32];
+    int o = get_group_id(0);
+    int lid = get_local_id(0);
+    if (o >= m) return;
+    int nb = k >> 5;
+    float v = dot_q4_coop(q + (long)o * (nb << 4), s + (long)o * nb, x, k, lid, lacc);
+    if (lid == 0) {
+        y[o] = silu_f(v + bias[o]);
+    }
+}
+
+__kernel void gemv_q4_head_4row(
+    __global const uchar* q,
+    __global const float* s,
+    __global const float* x,
+    __global float* y,
+    int m,
+    int k
+) {
+    __local float lx[1024];
+    __local float lacc[64];
+    int base_o = get_group_id(0) * 4;
+    int lid = get_local_id(0);
+    for (int i = lid; i < k; i += 64) {
+        lx[i] = x[i];
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    int sub = lid >> 4;
+    int lane = lid & 15;
+    int o = base_o + sub;
+    int nb = k >> 5;
+    float acc = 0.0f;
+    if (o < m) {
+        __global const uchar* row_q = q + (long)o * (nb << 4);
+        __global const float* row_s = s + (long)o * nb;
+        for (int b = 0; b < nb; b++) {
+            uchar byte = row_q[(b << 4) + lane];
+            float sc = row_s[b];
+            int base = b << 5;
+            float lo = (float)((int)(byte & 0x0Fu) - 8);
+            float hi = (float)((int)((byte >> 4) & 0x0Fu) - 8);
+            acc += (lo * lx[base + lane] + hi * lx[base + 16 + lane]) * sc;
+        }
+    }
+    lacc[lid] = acc;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (lane < 8) lacc[lid] += lacc[lid + 8];
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (lane < 4) lacc[lid] += lacc[lid + 4];
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (lane < 2) lacc[lid] += lacc[lid + 2];
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (lane == 0 && o < m) {
+        y[o] = lacc[lid] + lacc[lid + 1];
+    }
+}
+
+__kernel void moe_all_up_swiglu_q4(
+    __global const uchar* sh_q, __global const float* sh_s,
+    __global const uchar* ex_q, __global const float* ex_s,
+    __global const int* route_idx,
+    int ex_q_stride, int ex_s_stride,
+    __global const float* z,
+    __global float* sh_mid, __global float* ex_m0, __global float* ex_m1,
+    int h_sh, int h_ex, int d
+) {
+    __local float lacc[32];
+    int gid = get_group_id(0);
+    int lid = get_local_id(0);
+    int nb = d >> 5;
+    int row_qb = nb << 4;
+
+    __global const uchar* row_g;
+    __global const uchar* row_u;
+    __global const float* sc_g;
+    __global const float* sc_u;
+    __global float* dst;
+    int out_idx;
+
+    if (gid < h_sh) {
+        out_idx = gid;
+        row_g = sh_q + (long)out_idx * row_qb;
+        row_u = sh_q + (long)(h_sh + out_idx) * row_qb;
+        sc_g = sh_s + (long)out_idx * nb;
+        sc_u = sh_s + (long)(h_sh + out_idx) * nb;
+        dst = sh_mid;
+    } else if (gid < h_sh + h_ex) {
+        out_idx = gid - h_sh;
+        int e = route_idx[0];
+        row_g = ex_q + (long)e * ex_q_stride + (long)out_idx * row_qb;
+        row_u = ex_q + (long)e * ex_q_stride + (long)(h_ex + out_idx) * row_qb;
+        sc_g = ex_s + (long)e * ex_s_stride + (long)out_idx * nb;
+        sc_u = ex_s + (long)e * ex_s_stride + (long)(h_ex + out_idx) * nb;
+        dst = ex_m0;
+    } else {
+        out_idx = gid - h_sh - h_ex;
+        int e = route_idx[1];
+        row_g = ex_q + (long)e * ex_q_stride + (long)out_idx * row_qb;
+        row_u = ex_q + (long)e * ex_q_stride + (long)(h_ex + out_idx) * row_qb;
+        sc_g = ex_s + (long)e * ex_s_stride + (long)out_idx * nb;
+        sc_u = ex_s + (long)e * ex_s_stride + (long)(h_ex + out_idx) * nb;
+        dst = ex_m1;
+    }
+
+    float g = dot_q4_coop(row_g, sc_g, z, d, lid, lacc);
+    float u = dot_q4_coop(row_u, sc_u, z, d, lid, lacc);
+    if (lid == 0) {
+        dst[out_idx] = silu_f(g) * u;
+    }
+}
+
+__kernel void moe_all_dn_combine_q4(
+    __global const uchar* sh_q, __global const float* sh_s,
+    __global const uchar* ex_q, __global const float* ex_s,
+    __global const int* route_idx, __global const float* route_prob,
+    int ex_q_stride, int ex_s_stride,
+    __global const float* sh_mid, __global const float* ex_m0, __global const float* ex_m1,
+    __global float* x,
+    int d, int h_sh, int h_ex
+) {
+    __local float lacc[32];
+    int o = get_group_id(0);
+    int lid = get_local_id(0);
+    if (o >= d) return;
+
+    int nb_sh = h_sh >> 5;
+    int nb_ex = h_ex >> 5;
+    float s_sh = dot_q4_coop(sh_q + (long)o * (nb_sh << 4), sh_s + (long)o * nb_sh, sh_mid, h_sh, lid, lacc);
+    int e0 = route_idx[0];
+    int e1 = route_idx[1];
+    float s_e0 = dot_q4_coop(ex_q + (long)e0 * ex_q_stride + (long)o * (nb_ex << 4), ex_s + (long)e0 * ex_s_stride + (long)o * nb_ex, ex_m0, h_ex, lid, lacc);
+    float s_e1 = dot_q4_coop(ex_q + (long)e1 * ex_q_stride + (long)o * (nb_ex << 4), ex_s + (long)e1 * ex_s_stride + (long)o * nb_ex, ex_m1, h_ex, lid, lacc);
+    if (lid == 0) {
+        x[o] += s_sh + route_prob[0] * s_e0 + route_prob[1] * s_e1;
+    }
+}
 "#;
 
 #[cfg(any(windows, unix))]
@@ -769,6 +1094,13 @@ enum GpuMixer {
     LocalAttn {
         qkv_q: ClMem, qkv_s: ClMem, qn_w: ClMem, kn_w: ClMem, out_q: ClMem, out_s: ClMem,
         k_cache: ClMem, v_cache: ClMem, meta: ClMem, w_win: usize,
+    },
+    GqaAttn {
+        q_q: ClMem, q_s: ClMem, q_b: Option<ClMem>,
+        k_q: ClMem, k_s: ClMem, k_b: Option<ClMem>,
+        v_q: ClMem, v_s: ClMem, v_b: Option<ClMem>,
+        out_q: ClMem, out_s: ClMem,
+        k_cache: ClMem, v_cache: ClMem, meta: ClMem, max_ctx: usize,
     },
 }
 
@@ -809,13 +1141,16 @@ pub struct GpuResidentEngine<'a> {
     k_dn_heads: ClKernel,
     k_la_heads: ClKernel,
     k_la_meta: ClKernel,
+    k_gqa_kv: ClKernel,
+    k_gqa_heads: ClKernel,
+    k_gqa_meta: ClKernel,
     k_argmax: ClKernel,
     emb_q: ClMem, emb_s: ClMem, norm_w: ClMem, head_q: ClMem, head_s: ClMem,
     cos_tab: ClMem, sin_tab: ClMem, dummy_bias: ClMem,
     layers: Vec<GpuLayer>,
     x: ClMem, z: ClMem,
     vg: ClMem, vc: ClMem, dt1: ClMem, dt2: ClMem, y_rg: ClMem,
-    qkv: ClMem, k_conv: ClMem, alpha: ClMem, beta: ClMem, gate: ClMem, y_in: ClMem,
+    qkv: ClMem, k_buf: ClMem, v_buf: ClMem, k_conv: ClMem, alpha: ClMem, beta: ClMem, gate: ClMem, y_in: ClMem,
     sh_mid: ClMem, ex_m0: ClMem, ex_m1: ClMem,
     route_idx: ClMem, route_prob: ClMem,
     logits: ClMem, top_tok: ClMem,
@@ -854,9 +1189,10 @@ impl<'a> GpuResidentEngine<'a> {
     }
 
     pub fn new(cart: &'a DwcCartridge, device_index: usize) -> Result<Self, String> {
-        if cart.header.quant_mode != 0 {
-            return Err("GpuResidentEngine supports INT8 (.dwc quant_mode=0) cartridges".into());
+        if cart.header.quant_mode > 1 {
+            return Err("GpuResidentEngine supports INT8 (quant_mode=0) and Q4_0 (quant_mode=1) cartridges".into());
         }
+        let is_q4 = cart.header.quant_mode == 1;
         let api = ClApi::load().ok_or_else(|| "OpenCL runtime not found".to_string())?;
         let mut all_mems = Vec::with_capacity(256);
 
@@ -920,12 +1256,12 @@ impl<'a> GpuResidentEngine<'a> {
 
         let k_emb = mk_k("emb_lookup_i8")?;
         let k_rmsnorm = mk_k("rmsnorm_f32")?;
-        let k_gemv_i8 = mk_k("gemv_i8_coop")?;
-        let k_gemv_silu = mk_k("gemv_i8_silu_coop")?;
-        let k_head_4row = mk_k("gemv_i8_head_4row")?;
+        let k_gemv_i8 = mk_k(if is_q4 { "gemv_q4_coop" } else { "gemv_i8_coop" })?;
+        let k_gemv_silu = mk_k(if is_q4 { "gemv_q4_silu_coop" } else { "gemv_i8_silu_coop" })?;
+        let k_head_4row = mk_k(if is_q4 { "gemv_q4_head_4row" } else { "gemv_i8_head_4row" })?;
         let k_ffn_norm_router = mk_k("ffn_norm_and_router")?;
-        let k_moe_up = mk_k("moe_all_up_swiglu")?;
-        let k_moe_dn = mk_k("moe_all_dn_combine")?;
+        let k_moe_up = mk_k(if is_q4 { "moe_all_up_swiglu_q4" } else { "moe_all_up_swiglu" })?;
+        let k_moe_dn = mk_k(if is_q4 { "moe_all_dn_combine_q4" } else { "moe_all_dn_combine" })?;
         let k_dn_ab = mk_k("deltanet_alpha_beta")?;
         let k_rg_conv = mk_k("rglru_conv_silu")?;
         let k_rg_rec = mk_k("rglru_recurrence")?;
@@ -933,6 +1269,9 @@ impl<'a> GpuResidentEngine<'a> {
         let k_dn_heads = mk_k("deltanet_heads")?;
         let k_la_heads = mk_k("local_attn_heads")?;
         let k_la_meta = mk_k("local_attn_advance_meta")?;
+        let k_gqa_kv = mk_k("gqa_rope_kv_write")?;
+        let k_gqa_heads = mk_k("gqa_attn_heads")?;
+        let k_gqa_meta = mk_k("gqa_meta_step")?;
         let k_argmax = mk_k("argmax_f32")?;
 
         let cfg = &cart.header.config;
@@ -941,11 +1280,12 @@ impl<'a> GpuResidentEngine<'a> {
         let ahd = d / cfg.attn_heads;
         let half = ahd / 2;
         let max_w = cfg.local_windows.iter().copied().max().unwrap_or(512).max(16);
+        let rope_theta = if cfg.pos_mode == 2 { 1_000_000.0f32 } else { 10_000.0f32 };
         let mut cos_v = vec![0.0f32; max_w * half];
         let mut sin_v = vec![0.0f32; max_w * half];
         for dist in 0..max_w {
             for j in 0..half {
-                let freq = 10000.0f32.powf(-(2.0 * (j as f32)) / (ahd as f32));
+                let freq = rope_theta.powf(-(2.0 * (j as f32)) / (ahd as f32));
                 let ang = (dist as f32) * freq;
                 cos_v[dist * half + j] = ang.cos();
                 sin_v[dist * half + j] = ang.sin();
@@ -1014,42 +1354,79 @@ impl<'a> GpuResidentEngine<'a> {
                         w_win,
                     }
                 }
+                3 => {
+                    let max_ctx = cfg.local_windows[i].max(256).min(2048);
+                    let kv_heads = cfg.delta_heads.max(1);
+                    let hd = d / cfg.attn_heads;
+                    let q_b = match cart.tensor_f32(&format!("L{i}.q.b")) {
+                        Ok(s) => Some(Self::upload_f32(&api, ctx, &mut all_mems, s)?),
+                        Err(_) => None,
+                    };
+                    let k_b = match cart.tensor_f32(&format!("L{i}.k.b")) {
+                        Ok(s) => Some(Self::upload_f32(&api, ctx, &mut all_mems, s)?),
+                        Err(_) => None,
+                    };
+                    let v_b = match cart.tensor_f32(&format!("L{i}.v.b")) {
+                        Ok(s) => Some(Self::upload_f32(&api, ctx, &mut all_mems, s)?),
+                        Err(_) => None,
+                    };
+                    GpuMixer::GqaAttn {
+                        q_q: Self::upload_bytes(&api, ctx, &mut all_mems, cart.tensor_u8(&format!("L{i}.q.q"))?)?,
+                        q_s: Self::upload_f32(&api, ctx, &mut all_mems, cart.tensor_f32(&format!("L{i}.q.s"))?)?,
+                        q_b,
+                        k_q: Self::upload_bytes(&api, ctx, &mut all_mems, cart.tensor_u8(&format!("L{i}.k.q"))?)?,
+                        k_s: Self::upload_f32(&api, ctx, &mut all_mems, cart.tensor_f32(&format!("L{i}.k.s"))?)?,
+                        k_b,
+                        v_q: Self::upload_bytes(&api, ctx, &mut all_mems, cart.tensor_u8(&format!("L{i}.v.q"))?)?,
+                        v_s: Self::upload_f32(&api, ctx, &mut all_mems, cart.tensor_f32(&format!("L{i}.v.s"))?)?,
+                        v_b,
+                        out_q: Self::upload_bytes(&api, ctx, &mut all_mems, cart.tensor_u8(&format!("L{i}.out.q"))?)?,
+                        out_s: Self::upload_f32(&api, ctx, &mut all_mems, cart.tensor_f32(&format!("L{i}.out.s"))?)?,
+                        k_cache: Self::alloc_zero_rw(&api, ctx, &mut all_mems, kv_heads * max_ctx * hd * 4)?,
+                        v_cache: Self::alloc_zero_rw(&api, ctx, &mut all_mems, kv_heads * max_ctx * hd * 4)?,
+                        meta: Self::alloc_zero_rw(&api, ctx, &mut all_mems, 8)?,
+                        max_ctx,
+                    }
+                }
                 other => return Err(format!("Unknown layer type {other}")),
             };
+            let has_moe = cfg.num_experts > 0;
             layers.push(GpuLayer {
                 m_norm,
                 mixer,
                 f_norm: Self::upload_f32(&api, ctx, &mut all_mems, cart.tensor_f32(&format!("L{i}.f_norm"))?)?,
-                router_w: Self::upload_f32(&api, ctx, &mut all_mems, cart.tensor_f32(&format!("L{i}.router_w"))?)?,
-                exp_bias: Self::upload_f32(&api, ctx, &mut all_mems, cart.tensor_f32(&format!("L{i}.exp_bias"))?)?,
+                router_w: if has_moe { Self::upload_f32(&api, ctx, &mut all_mems, cart.tensor_f32(&format!("L{i}.router_w"))?)? } else { dummy_bias },
+                exp_bias: if has_moe { Self::upload_f32(&api, ctx, &mut all_mems, cart.tensor_f32(&format!("L{i}.exp_bias"))?)? } else { dummy_bias },
                 sh_up_q: Self::upload_bytes(&api, ctx, &mut all_mems, cart.tensor_u8(&format!("L{i}.sh_up.q"))?)?,
                 sh_up_s: Self::upload_f32(&api, ctx, &mut all_mems, cart.tensor_f32(&format!("L{i}.sh_up.s"))?)?,
                 sh_dn_q: Self::upload_bytes(&api, ctx, &mut all_mems, cart.tensor_u8(&format!("L{i}.sh_dn.q"))?)?,
                 sh_dn_s: Self::upload_f32(&api, ctx, &mut all_mems, cart.tensor_f32(&format!("L{i}.sh_dn.s"))?)?,
-                w_up_q: Self::upload_bytes(&api, ctx, &mut all_mems, cart.tensor_u8(&format!("L{i}.w_up.q"))?)?,
-                w_up_s: Self::upload_f32(&api, ctx, &mut all_mems, cart.tensor_f32(&format!("L{i}.w_up.s"))?)?,
-                w_dn_q: Self::upload_bytes(&api, ctx, &mut all_mems, cart.tensor_u8(&format!("L{i}.w_dn.q"))?)?,
-                w_dn_s: Self::upload_f32(&api, ctx, &mut all_mems, cart.tensor_f32(&format!("L{i}.w_dn.s"))?)?,
+                w_up_q: if has_moe { Self::upload_bytes(&api, ctx, &mut all_mems, cart.tensor_u8(&format!("L{i}.w_up.q"))?)? } else { dummy_bias },
+                w_up_s: if has_moe { Self::upload_f32(&api, ctx, &mut all_mems, cart.tensor_f32(&format!("L{i}.w_up.s"))?)? } else { dummy_bias },
+                w_dn_q: if has_moe { Self::upload_bytes(&api, ctx, &mut all_mems, cart.tensor_u8(&format!("L{i}.w_dn.q"))?)? } else { dummy_bias },
+                w_dn_s: if has_moe { Self::upload_f32(&api, ctx, &mut all_mems, cart.tensor_f32(&format!("L{i}.w_dn.s"))?)? } else { dummy_bias },
             });
         }
 
         let max_qkv = (3 * inner).max(3 * d);
         let x = Self::alloc_zero_rw(&api, ctx, &mut all_mems, d * 4)?;
         let z = Self::alloc_zero_rw(&api, ctx, &mut all_mems, d * 4)?;
-        let vg = Self::alloc_zero_rw(&api, ctx, &mut all_mems, 2 * cfg.rglru_m * 4)?;
-        let vc = Self::alloc_zero_rw(&api, ctx, &mut all_mems, cfg.rglru_m * 4)?;
-        let dt1 = Self::alloc_zero_rw(&api, ctx, &mut all_mems, cfg.rglru_r * 4)?;
-        let dt2 = Self::alloc_zero_rw(&api, ctx, &mut all_mems, cfg.rglru_m * 4)?;
-        let y_rg = Self::alloc_zero_rw(&api, ctx, &mut all_mems, cfg.rglru_m * 4)?;
+        let vg = Self::alloc_zero_rw(&api, ctx, &mut all_mems, 2 * cfg.rglru_m.max(1) * 4)?;
+        let vc = Self::alloc_zero_rw(&api, ctx, &mut all_mems, cfg.rglru_m.max(1) * 4)?;
+        let dt1 = Self::alloc_zero_rw(&api, ctx, &mut all_mems, cfg.rglru_r.max(1) * 4)?;
+        let dt2 = Self::alloc_zero_rw(&api, ctx, &mut all_mems, cfg.rglru_m.max(1) * 4)?;
+        let y_rg = Self::alloc_zero_rw(&api, ctx, &mut all_mems, cfg.rglru_m.max(1) * 4)?;
         let qkv = Self::alloc_zero_rw(&api, ctx, &mut all_mems, max_qkv * 4)?;
-        let k_conv = Self::alloc_zero_rw(&api, ctx, &mut all_mems, inner * 4)?;
-        let alpha = Self::alloc_zero_rw(&api, ctx, &mut all_mems, cfg.delta_heads * 4)?;
-        let beta = Self::alloc_zero_rw(&api, ctx, &mut all_mems, cfg.delta_heads * 4)?;
-        let gate = Self::alloc_zero_rw(&api, ctx, &mut all_mems, inner * 4)?;
+        let k_buf = Self::alloc_zero_rw(&api, ctx, &mut all_mems, inner.max(d) * 4)?;
+        let v_buf = Self::alloc_zero_rw(&api, ctx, &mut all_mems, inner.max(d) * 4)?;
+        let k_conv = Self::alloc_zero_rw(&api, ctx, &mut all_mems, inner.max(1) * 4)?;
+        let alpha = Self::alloc_zero_rw(&api, ctx, &mut all_mems, cfg.delta_heads.max(1) * 4)?;
+        let beta = Self::alloc_zero_rw(&api, ctx, &mut all_mems, cfg.delta_heads.max(1) * 4)?;
+        let gate = Self::alloc_zero_rw(&api, ctx, &mut all_mems, inner.max(1) * 4)?;
         let y_in = Self::alloc_zero_rw(&api, ctx, &mut all_mems, inner.max(d) * 4)?;
-        let sh_mid = Self::alloc_zero_rw(&api, ctx, &mut all_mems, cfg.h_shared * 4)?;
-        let ex_m0 = Self::alloc_zero_rw(&api, ctx, &mut all_mems, cfg.h_expert * 4)?;
-        let ex_m1 = Self::alloc_zero_rw(&api, ctx, &mut all_mems, cfg.h_expert * 4)?;
+        let sh_mid = Self::alloc_zero_rw(&api, ctx, &mut all_mems, cfg.h_shared.max(1) * 4)?;
+        let ex_m0 = Self::alloc_zero_rw(&api, ctx, &mut all_mems, cfg.h_expert.max(1) * 4)?;
+        let ex_m1 = Self::alloc_zero_rw(&api, ctx, &mut all_mems, cfg.h_expert.max(1) * 4)?;
         let route_idx = Self::alloc_zero_rw(&api, ctx, &mut all_mems, 8)?;
         let route_prob = Self::alloc_zero_rw(&api, ctx, &mut all_mems, 8)?;
         let logits = Self::alloc_zero_rw(&api, ctx, &mut all_mems, cfg.vocab_size * 4)?;
@@ -1061,9 +1438,9 @@ impl<'a> GpuResidentEngine<'a> {
             cart, device_name, vram_mib, api, ctx, queue, prog, all_mems,
             k_emb, k_rmsnorm, k_gemv_i8, k_gemv_silu, k_head_4row, k_ffn_norm_router,
             k_moe_up, k_moe_dn, k_dn_ab, k_rg_conv, k_rg_rec, k_dn_conv, k_dn_heads,
-            k_la_heads, k_la_meta, k_argmax,
+            k_la_heads, k_la_meta, k_gqa_kv, k_gqa_heads, k_gqa_meta, k_argmax,
             emb_q, emb_s, norm_w, head_q, head_s, cos_tab, sin_tab, dummy_bias, layers,
-            x, z, vg, vc, dt1, dt2, y_rg, qkv, k_conv, alpha, beta, gate, y_in,
+            x, z, vg, vc, dt1, dt2, y_rg, qkv, k_buf, v_buf, k_conv, alpha, beta, gate, y_in,
             sh_mid, ex_m0, ex_m1, route_idx, route_prob, logits, top_tok,
         })
     }
@@ -1087,7 +1464,8 @@ impl<'a> GpuResidentEngine<'a> {
                         let _ = (self.api.enqueue_write_buffer)(self.queue, *s_state, CL_FALSE, 0, cfg.delta_heads * cfg.delta_head_dim * cfg.delta_head_dim * 4, zeros.as_ptr() as *const c_void, 0, std::ptr::null(), std::ptr::null_mut());
                         let _ = (self.api.enqueue_write_buffer)(self.queue, *c_state, CL_FALSE, 0, inner * 3 * 4, zeros.as_ptr() as *const c_void, 0, std::ptr::null(), std::ptr::null_mut());
                     }
-                    GpuMixer::LocalAttn { meta, .. } => {
+                    GpuMixer::LocalAttn { meta, .. }
+                    | GpuMixer::GqaAttn { meta, .. } => {
                         let _ = (self.api.enqueue_write_buffer)(self.queue, *meta, CL_FALSE, 0, 8, zeros.as_ptr() as *const c_void, 0, std::ptr::null(), std::ptr::null_mut());
                     }
                 }
@@ -1148,10 +1526,11 @@ impl<'a> GpuResidentEngine<'a> {
         let inner = cfg.delta_heads * cfg.delta_head_dim;
         let h_sh = cfg.h_shared;
         let h_ex = cfg.h_expert;
-        let up_q_stride = 2 * h_ex * d;
-        let up_s_stride = 2 * h_ex;
-        let dn_q_stride = d * h_ex;
-        let dn_s_stride = d;
+        let is_q4 = self.cart.header.quant_mode == 1;
+        let up_q_stride = if is_q4 { 2 * h_ex * (d / 32) * 16 } else { 2 * h_ex * d };
+        let up_s_stride = if is_q4 { 2 * h_ex * (d / 32) } else { 2 * h_ex };
+        let dn_q_stride = if is_q4 { d * (h_ex / 32) * 16 } else { d * h_ex };
+        let dn_s_stride = if is_q4 { d * (h_ex / 32) } else { d };
 
         unsafe {
             self.arg_mem(self.k_emb, 0, self.emb_q);
@@ -1271,6 +1650,70 @@ impl<'a> GpuResidentEngine<'a> {
                         // Fused out_proj + residual add into x
                         self.run_gemv_i8(*out_q, *out_s, None, true, self.y_in, self.x, d, d);
                     }
+                    GpuMixer::GqaAttn {
+                        q_q, q_s, q_b, k_q, k_s, k_b, v_q, v_s, v_b, out_q, out_s,
+                        k_cache, v_cache, meta, max_ctx,
+                    } => {
+                        let n_q = cfg.attn_heads;
+                        let n_kv = cfg.delta_heads.max(1);
+                        let hd = d / n_q;
+                        let kv_dim = n_kv * hd;
+                        self.run_gemv_i8(*q_q, *q_s, *q_b, false, self.z, self.qkv, d, d);
+                        self.run_gemv_i8(*k_q, *k_s, *k_b, false, self.z, self.k_buf, kv_dim, d);
+                        self.run_gemv_i8(*v_q, *v_s, *v_b, false, self.z, self.v_buf, kv_dim, d);
+
+                        self.arg_mem(self.k_gqa_kv, 0, self.k_buf);
+                        self.arg_mem(self.k_gqa_kv, 1, self.v_buf);
+                        self.arg_mem(self.k_gqa_kv, 2, self.cos_tab);
+                        self.arg_mem(self.k_gqa_kv, 3, self.sin_tab);
+                        self.arg_mem(self.k_gqa_kv, 4, *k_cache);
+                        self.arg_mem(self.k_gqa_kv, 5, *v_cache);
+                        self.arg_mem(self.k_gqa_kv, 6, *meta);
+                        self.arg_i32(self.k_gqa_kv, 7, n_kv as c_int);
+                        self.arg_i32(self.k_gqa_kv, 8, hd as c_int);
+                        self.arg_i32(self.k_gqa_kv, 9, *max_ctx as c_int);
+                        self.run_1d(self.k_gqa_kv, kv_dim, None);
+
+                        self.arg_mem(self.k_gqa_heads, 0, self.qkv);
+                        self.arg_mem(self.k_gqa_heads, 1, self.cos_tab);
+                        self.arg_mem(self.k_gqa_heads, 2, self.sin_tab);
+                        self.arg_mem(self.k_gqa_heads, 3, *k_cache);
+                        self.arg_mem(self.k_gqa_heads, 4, *v_cache);
+                        self.arg_mem(self.k_gqa_heads, 5, *meta);
+                        self.arg_mem(self.k_gqa_heads, 6, self.y_in);
+                        self.arg_i32(self.k_gqa_heads, 7, n_q as c_int);
+                        self.arg_i32(self.k_gqa_heads, 8, n_kv as c_int);
+                        self.arg_i32(self.k_gqa_heads, 9, hd as c_int);
+                        self.arg_i32(self.k_gqa_heads, 10, *max_ctx as c_int);
+                        self.run_1d(self.k_gqa_heads, n_q * 64, Some(64));
+
+                        self.arg_mem(self.k_gqa_meta, 0, *meta);
+                        self.arg_i32(self.k_gqa_meta, 1, *max_ctx as c_int);
+                        self.run_1d(self.k_gqa_meta, 1, None);
+
+                        self.run_gemv_i8(*out_q, *out_s, None, true, self.y_in, self.x, d, d);
+                    }
+                }
+
+                if cfg.num_experts == 0 {
+                    self.run_rmsnorm(self.x, lw.f_norm, self.z, d);
+                    self.arg_mem(self.k_moe_up, 0, lw.sh_up_q);
+                    self.arg_mem(self.k_moe_up, 1, lw.sh_up_s);
+                    self.arg_mem(self.k_moe_up, 2, lw.w_up_q);
+                    self.arg_mem(self.k_moe_up, 3, lw.w_up_s);
+                    self.arg_mem(self.k_moe_up, 4, self.route_idx);
+                    self.arg_i32(self.k_moe_up, 5, 0);
+                    self.arg_i32(self.k_moe_up, 6, 0);
+                    self.arg_mem(self.k_moe_up, 7, self.z);
+                    self.arg_mem(self.k_moe_up, 8, self.sh_mid);
+                    self.arg_mem(self.k_moe_up, 9, self.ex_m0);
+                    self.arg_mem(self.k_moe_up, 10, self.ex_m1);
+                    self.arg_i32(self.k_moe_up, 11, h_sh as c_int);
+                    self.arg_i32(self.k_moe_up, 12, 0);
+                    self.arg_i32(self.k_moe_up, 13, d as c_int);
+                    self.run_1d(self.k_moe_up, h_sh * 32, Some(32));
+                    self.run_gemv_i8(lw.sh_dn_q, lw.sh_dn_s, None, true, self.sh_mid, self.x, d, h_sh);
+                    continue;
                 }
 
                 // Fused FFN: ONLY 3 KERNELS FOR ENTIRE MoE + SHARED SwiGLU BLOCK! (was 13 kernels!)
@@ -1328,7 +1771,7 @@ impl<'a> GpuResidentEngine<'a> {
 
             self.run_rmsnorm(self.x, self.norm_w, self.z, d);
             // 4-row-per-workgroup cached LM Head (4x less global reads of z)
-            if d <= 512 {
+            if d <= 1024 {
                 let n_groups = (cfg.vocab_size + 3) / 4;
                 self.arg_mem(self.k_head_4row, 0, self.head_q);
                 self.arg_mem(self.k_head_4row, 1, self.head_s);
@@ -1378,7 +1821,8 @@ impl<'a> Drop for GpuResidentEngine<'a> {
                 self.k_emb, self.k_rmsnorm, self.k_gemv_i8, self.k_gemv_silu, self.k_head_4row,
                 self.k_ffn_norm_router, self.k_moe_up, self.k_moe_dn, self.k_dn_ab,
                 self.k_rg_conv, self.k_rg_rec, self.k_dn_conv, self.k_dn_heads,
-                self.k_la_heads, self.k_la_meta, self.k_argmax,
+                self.k_la_heads, self.k_la_meta, self.k_gqa_kv, self.k_gqa_heads, self.k_gqa_meta,
+                self.k_argmax,
             ] {
                 (self.api.release_kernel)(k);
             }

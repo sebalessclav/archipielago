@@ -621,7 +621,7 @@ impl<'a, B: ComputeBackend> NativeTrainer<'a, B> {
             let out_in_dim = match mcfg.layer_types[i] {
                 0 => mcfg.rglru_m,
                 1 => inner,
-                2 => d,
+                2 | 3 => d,
                 other => return Err(format!("Unknown layer type {other}")),
             };
             layers.push(LayerAdapters {
@@ -1608,7 +1608,8 @@ impl<'a, B: ComputeBackend> NativeTrainer<'a, B> {
             let (out_q, out_s, out_in) = match &lw.mixer {
                 MixerWeights::RgLru { out_q, out_s, .. } => (*out_q, *out_s, mcfg.rglru_m),
                 MixerWeights::DeltaNet { out_q, out_s, .. } => (*out_q, *out_s, inner),
-                MixerWeights::LocalAttn { out_q, out_s, .. } => (*out_q, *out_s, d),
+                MixerWeights::LocalAttn { out_q, out_s, .. }
+                | MixerWeights::GqaAttn { out_q, out_s, .. } => (*out_q, *out_s, d),
             };
             let mut out_w = dequant_matrix(out_q, out_s, d, out_in, qmode);
             la.out_lora.merge_into(&mut out_w);

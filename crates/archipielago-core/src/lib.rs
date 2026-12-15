@@ -45,6 +45,12 @@ pub enum LayerState {
         ring_head: usize,
         w: usize,
     },
+    GqaAttn {
+        k_cache: Vec<f32>,
+        v_cache: Vec<f32>,
+        pos: usize,
+        max_ctx: usize,
+    },
 }
 
 #[derive(Clone)]
@@ -77,6 +83,17 @@ impl LraState {
                         w,
                     });
                 }
+                3 => {
+                    let max_ctx = cfg.local_windows[i].max(256);
+                    let kv_heads = cfg.delta_heads.max(1);
+                    let hd = cfg.delta_head_dim.max(ahd);
+                    layers.push(LayerState::GqaAttn {
+                        k_cache: vec![0.0; kv_heads * max_ctx * hd],
+                        v_cache: vec![0.0; kv_heads * max_ctx * hd],
+                        pos: 0,
+                        max_ctx,
+                    });
+                }
                 other => panic!("Unknown layer type: {other}"),
             }
         }
@@ -90,6 +107,9 @@ impl LraState {
                 LayerState::RgLru { h, c } => (h.len() + c.len()) * 4,
                 LayerState::DeltaNet { s, c } => (s.len() + c.len()) * 4,
                 LayerState::LocalAttn {
+                    k_cache, v_cache, ..
+                }
+                | LayerState::GqaAttn {
                     k_cache, v_cache, ..
                 } => (k_cache.len() + v_cache.len()) * 4,
             })
@@ -119,6 +139,16 @@ impl LraState {
                     v_cache.fill(0.0);
                     *cache_len = 0;
                     *ring_head = 0;
+                }
+                LayerState::GqaAttn {
+                    k_cache,
+                    v_cache,
+                    pos,
+                    ..
+                } => {
+                    k_cache.fill(0.0);
+                    v_cache.fill(0.0);
+                    *pos = 0;
                 }
             }
         }
@@ -270,6 +300,9 @@ impl Drop for LraState {
                 }
                 LayerState::LocalAttn {
                     k_cache, v_cache, ..
+                }
+                | LayerState::GqaAttn {
+                    k_cache, v_cache, ..
                 } => {
                     volatile_zero(k_cache);
                     volatile_zero(v_cache);
@@ -386,6 +419,19 @@ enum MixerWeights<'a> {
         out_q: &'a [u8],
         out_s: &'a [f32],
     },
+    GqaAttn {
+        q_q: &'a [u8],
+        q_s: &'a [f32],
+        q_b: Option<&'a [f32]>,
+        k_q: &'a [u8],
+        k_s: &'a [f32],
+        k_b: Option<&'a [f32]>,
+        v_q: &'a [u8],
+        v_s: &'a [f32],
+        v_b: Option<&'a [f32]>,
+        out_q: &'a [u8],
+        out_s: &'a [f32],
+    },
 }
 
 struct LayerWeights<'a> {
@@ -436,11 +482,12 @@ impl<'a, B: ComputeBackend> ArchipielagoEngine<'a, B> {
         let max_w = cfg.local_windows.iter().copied().max().unwrap_or(512).max(16);
         let ahd = d / cfg.attn_heads;
         let half = ahd / 2;
+        let rope_theta = if cfg.pos_mode == 2 { 1_000_000.0f32 } else { 10_000.0f32 };
         let mut cos_tab = vec![0.0f32; max_w * half];
         let mut sin_tab = vec![0.0f32; max_w * half];
         for dist in 0..max_w {
             for j in 0..half {
-                let freq = 10000.0f32.powf(-(2.0 * (j as f32)) / (ahd as f32));
+                let freq = rope_theta.powf(-(2.0 * (j as f32)) / (ahd as f32));
                 let ang = (dist as f32) * freq;
                 cos_tab[dist * half + j] = ang.cos();
                 sin_tab[dist * half + j] = ang.sin();
@@ -496,22 +543,36 @@ impl<'a, B: ComputeBackend> ArchipielagoEngine<'a, B> {
                     out_q: cart.tensor_u8(&format!("L{i}.out.q"))?,
                     out_s: cart.tensor_f32(&format!("L{i}.out.s"))?,
                 },
+                3 => MixerWeights::GqaAttn {
+                    q_q: cart.tensor_u8(&format!("L{i}.q.q"))?,
+                    q_s: cart.tensor_f32(&format!("L{i}.q.s"))?,
+                    q_b: cart.tensor_f32(&format!("L{i}.q.b")).ok(),
+                    k_q: cart.tensor_u8(&format!("L{i}.k.q"))?,
+                    k_s: cart.tensor_f32(&format!("L{i}.k.s"))?,
+                    k_b: cart.tensor_f32(&format!("L{i}.k.b")).ok(),
+                    v_q: cart.tensor_u8(&format!("L{i}.v.q"))?,
+                    v_s: cart.tensor_f32(&format!("L{i}.v.s"))?,
+                    v_b: cart.tensor_f32(&format!("L{i}.v.b")).ok(),
+                    out_q: cart.tensor_u8(&format!("L{i}.out.q"))?,
+                    out_s: cart.tensor_f32(&format!("L{i}.out.s"))?,
+                },
                 other => return Err(format!("Unknown layer type {other} at L{i}")),
             };
+            let has_moe = cfg.num_experts > 0;
             layers.push(LayerWeights {
                 m_norm,
                 mixer,
                 f_norm: cart.tensor_f32(&format!("L{i}.f_norm"))?,
-                router_w: cart.tensor_f32(&format!("L{i}.router_w"))?,
-                exp_bias: cart.tensor_f32(&format!("L{i}.exp_bias"))?,
+                router_w: if has_moe { cart.tensor_f32(&format!("L{i}.router_w"))? } else { &[] },
+                exp_bias: if has_moe { cart.tensor_f32(&format!("L{i}.exp_bias"))? } else { &[] },
                 sh_up_q: cart.tensor_u8(&format!("L{i}.sh_up.q"))?,
                 sh_up_s: cart.tensor_f32(&format!("L{i}.sh_up.s"))?,
                 sh_dn_q: cart.tensor_u8(&format!("L{i}.sh_dn.q"))?,
                 sh_dn_s: cart.tensor_f32(&format!("L{i}.sh_dn.s"))?,
-                w_up_q: cart.tensor_u8(&format!("L{i}.w_up.q"))?,
-                w_up_s: cart.tensor_f32(&format!("L{i}.w_up.s"))?,
-                w_dn_q: cart.tensor_u8(&format!("L{i}.w_dn.q"))?,
-                w_dn_s: cart.tensor_f32(&format!("L{i}.w_dn.s"))?,
+                w_up_q: if has_moe { cart.tensor_u8(&format!("L{i}.w_up.q"))? } else { &[] },
+                w_up_s: if has_moe { cart.tensor_f32(&format!("L{i}.w_up.s"))? } else { &[] },
+                w_dn_q: if has_moe { cart.tensor_u8(&format!("L{i}.w_dn.q"))? } else { &[] },
+                w_dn_s: if has_moe { cart.tensor_f32(&format!("L{i}.w_dn.s"))? } else { &[] },
             });
         }
 
@@ -886,35 +947,107 @@ impl<'a, B: ComputeBackend> ArchipielagoEngine<'a, B> {
                         sc.x[j] += sc.proj[j];
                     }
                 }
+                (
+                    LayerState::GqaAttn {
+                        k_cache,
+                        v_cache,
+                        pos,
+                        max_ctx,
+                    },
+                    MixerWeights::GqaAttn {
+                        q_q,
+                        q_s,
+                        q_b,
+                        k_q,
+                        k_s,
+                        k_b,
+                        v_q,
+                        v_s,
+                        v_b,
+                        out_q,
+                        out_s,
+                    },
+                ) => {
+                    let n_q = cfg.attn_heads;
+                    let n_kv = cfg.delta_heads.max(1);
+                    let hd = d / n_q;
+                    let half = hd / 2;
+                    let kv_dim = n_kv * hd;
+                    let group = (n_q / n_kv).max(1);
+                    let cur_pos = (*pos).min(*max_ctx - 1);
+                    let seq_len_now = cur_pos + 1;
+                    *pos = (*pos + 1).min(*max_ctx - 1);
+
+                    // Q, K, V projections
+                    self.backend.gemv_quant(self.qmode, q_q, q_s, *q_b, &sc.z, &mut sc.qkv[..d], d, d);
+                    self.backend.gemv_quant(self.qmode, k_q, k_s, *k_b, &sc.z, &mut sc.qkv[d..d + kv_dim], kv_dim, d);
+                    self.backend.gemv_quant(self.qmode, v_q, v_s, *v_b, &sc.z, &mut sc.qkv[d + kv_dim..d + 2 * kv_dim], kv_dim, d);
+
+                    // Split-half RoPE (Qwen2.5 / Llama / Mistral)
+                    let ct = &self.cos_tab[cur_pos * half..(cur_pos + 1) * half];
+                    let st = &self.sin_tab[cur_pos * half..(cur_pos + 1) * half];
+                    for h in 0..n_q {
+                        let base = h * hd;
+                        for j in 0..half {
+                            let x0 = sc.qkv[base + j];
+                            let x1 = sc.qkv[base + half + j];
+                            sc.qkv[base + j] = x0 * ct[j] - x1 * st[j];
+                            sc.qkv[base + half + j] = x0 * st[j] + x1 * ct[j];
+                        }
+                    }
+                    for kh in 0..n_kv {
+                        let kbase = d + kh * hd;
+                        for j in 0..half {
+                            let x0 = sc.qkv[kbase + j];
+                            let x1 = sc.qkv[kbase + half + j];
+                            sc.qkv[kbase + j] = x0 * ct[j] - x1 * st[j];
+                            sc.qkv[kbase + half + j] = x0 * st[j] + x1 * ct[j];
+                        }
+                        let c_off = (kh * (*max_ctx) + cur_pos) * hd;
+                        k_cache[c_off..c_off + hd].copy_from_slice(&sc.qkv[kbase..kbase + hd]);
+                        let vbase = d + kv_dim + kh * hd;
+                        v_cache[c_off..c_off + hd].copy_from_slice(&sc.qkv[vbase..vbase + hd]);
+                    }
+
+                    // GQA Scaled Dot-Product Attention
+                    let inv_sqrt_d = 1.0f32 / (hd as f32).sqrt();
+                    for h in 0..n_q {
+                        let kh = h / group;
+                        let qh = &sc.qkv[h * hd..(h + 1) * hd];
+                        let kc_base = kh * (*max_ctx) * hd;
+                        let mut max_s = -1e30f32;
+                        for t in 0..seq_len_now {
+                            let kt = &k_cache[kc_base + t * hd..kc_base + (t + 1) * hd];
+                            let s_val = self.backend.dot_f32(qh, kt) * inv_sqrt_d;
+                            sc.scores[t] = s_val;
+                            if s_val > max_s { max_s = s_val; }
+                        }
+                        let mut sum_e = 0.0f32;
+                        for t in 0..seq_len_now {
+                            let e = (sc.scores[t] - max_s).exp();
+                            sc.scores[t] = e;
+                            sum_e += e;
+                        }
+                        let inv_e = 1.0f32 / (sum_e + 1e-9);
+                        let yh = &mut sc.y_in[h * hd..(h + 1) * hd];
+                        yh.fill(0.0);
+                        for t in 0..seq_len_now {
+                            let w_att = sc.scores[t] * inv_e;
+                            let vt = &v_cache[kc_base + t * hd..kc_base + (t + 1) * hd];
+                            self.backend.axpy_f32(yh, vt, w_att);
+                        }
+                    }
+
+                    self.backend.gemv_quant(self.qmode, out_q, out_s, None, &sc.y_in[..d], &mut sc.proj, d, d);
+                    for j in 0..d {
+                        sc.x[j] += sc.proj[j];
+                    }
+                }
                 _ => return Err(format!("LayerState / MixerWeights mismatch at L{i}")),
             }
 
-            // 2. Sparse MoE Top-2 + Shared SwiGLU
+            // 2. Dense SwiGLU (num_experts == 0) or Sparse MoE Top-2 + Shared SwiGLU
             self.backend.rmsnorm(&sc.x, lw.f_norm, &mut sc.z);
-            self.backend
-                .gemv_f32(lw.router_w, None, &sc.z, &mut sc.r_log, cfg.num_experts, d);
-
-            let (mut e0, mut e1) = (0usize, 1usize);
-            let (mut s0, mut s1) = (-1e30f32, -1e30f32);
-            for e in 0..cfg.num_experts {
-                let sc_v = sc.r_log[e] + lw.exp_bias[e];
-                if sc_v > s0 {
-                    s1 = s0;
-                    e1 = e0;
-                    s0 = sc_v;
-                    e0 = e;
-                } else if sc_v > s1 {
-                    s1 = sc_v;
-                    e1 = e;
-                }
-            }
-            let mx = s0.max(s1);
-            let p0_raw = (s0 - mx).exp();
-            let p1_raw = (s1 - mx).exp();
-            let inv_p = 1.0f32 / (p0_raw + p1_raw + 1e-9);
-            let p0 = p0_raw * inv_p;
-            let p1 = p1_raw * inv_p;
-
             let h_sh = cfg.h_shared;
             self.backend.gemv_quant(
                 self.qmode,
@@ -939,6 +1072,37 @@ impl<'a, B: ComputeBackend> ArchipielagoEngine<'a, B> {
                 d,
                 h_sh,
             );
+
+            if cfg.num_experts == 0 {
+                for j in 0..d {
+                    sc.x[j] += sc.sh_out[j];
+                }
+                continue;
+            }
+
+            self.backend
+                .gemv_f32(lw.router_w, None, &sc.z, &mut sc.r_log, cfg.num_experts, d);
+
+            let (mut e0, mut e1) = (0usize, 1usize);
+            let (mut s0, mut s1) = (-1e30f32, -1e30f32);
+            for e in 0..cfg.num_experts {
+                let sc_v = sc.r_log[e] + lw.exp_bias[e];
+                if sc_v > s0 {
+                    s1 = s0;
+                    e1 = e0;
+                    s0 = sc_v;
+                    e0 = e;
+                } else if sc_v > s1 {
+                    s1 = sc_v;
+                    e1 = e;
+                }
+            }
+            let mx = s0.max(s1);
+            let p0_raw = (s0 - mx).exp();
+            let p1_raw = (s1 - mx).exp();
+            let inv_p = 1.0f32 / (p0_raw + p1_raw + 1e-9);
+            let p0 = p0_raw * inv_p;
+            let p1 = p1_raw * inv_p;
 
             let h_ex = cfg.h_expert;
             self.backend.gemv_quant(
@@ -1023,7 +1187,8 @@ impl<'a, B: ComputeBackend> ArchipielagoEngine<'a, B> {
             return Ok(());
         }
         if tok_ids.len() == 1 {
-            return self.step_token(tok_ids[0], state, sc, compute_last_logits);
+            self.step_token(tok_ids[0], state, sc, compute_last_logits)?;
+            return Ok(());
         }
 
         const CHUNK: usize = 32;
@@ -1047,7 +1212,13 @@ impl<'a, B: ComputeBackend> ArchipielagoEngine<'a, B> {
         let mut y_rg_b = vec![0.0f32; CHUNK * m_rg];
         let mut qkv_b = vec![0.0f32; CHUNK * max_qkv];
         let mut gate_b = vec![0.0f32; CHUNK * inner];
-        let mut y_in_b = vec![0.0f32; CHUNK * inner.max(d)];
+        let mut y_in_b = vec![0.0f32; CHUNK * inner.max(d).max(cfg.attn_heads * cfg.delta_head_dim)];
+        let gqa_q_dim = cfg.attn_heads * cfg.delta_head_dim;
+        let gqa_kv_dim = cfg.delta_heads * cfg.delta_head_dim;
+        let has_gqa = cfg.layer_types.contains(&3);
+        let mut gqa_q_b = vec![0.0f32; if has_gqa { CHUNK * gqa_q_dim } else { 0 }];
+        let mut gqa_k_b = vec![0.0f32; if has_gqa { CHUNK * gqa_kv_dim } else { 0 }];
+        let mut gqa_v_b = vec![0.0f32; if has_gqa { CHUNK * gqa_kv_dim } else { 0 }];
         let mut sh_u_b = vec![0.0f32; CHUNK * 2 * h_sh];
         let mut sh_m_b = vec![0.0f32; CHUNK * h_sh];
         let mut sh_o_b = vec![0.0f32; CHUNK * d];
@@ -1458,6 +1629,159 @@ impl<'a, B: ComputeBackend> ArchipielagoEngine<'a, B> {
                             x_b[idx] += proj_b[idx];
                         }
                     }
+                    (
+                        LayerState::GqaAttn {
+                            k_cache,
+                            v_cache,
+                            pos,
+                            max_ctx,
+                        },
+                        MixerWeights::GqaAttn {
+                            q_q,
+                            q_s,
+                            q_b,
+                            k_q,
+                            k_s,
+                            k_b,
+                            v_q,
+                            v_s,
+                            v_b,
+                            out_q,
+                            out_s,
+                        },
+                    ) => {
+                        let n_heads = cfg.attn_heads;
+                        let n_kv = cfg.delta_heads;
+                        let hd = cfg.delta_head_dim;
+                        let half = hd / 2;
+                        let q_dim = n_heads * hd;
+                        let kv_dim = n_kv * hd;
+                        let groups = n_heads / n_kv;
+                        let mc = *max_ctx;
+                        let inv_sqrt_d = 1.0f32 / (hd as f32).sqrt();
+
+                        self.backend.gemm_quant(
+                            self.qmode,
+                            q_q,
+                            q_s,
+                            *q_b,
+                            &z_b[..b_len * d],
+                            &mut gqa_q_b[..b_len * q_dim],
+                            b_len,
+                            q_dim,
+                            d,
+                        );
+                        self.backend.gemm_quant(
+                            self.qmode,
+                            k_q,
+                            k_s,
+                            *k_b,
+                            &z_b[..b_len * d],
+                            &mut gqa_k_b[..b_len * kv_dim],
+                            b_len,
+                            kv_dim,
+                            d,
+                        );
+                        self.backend.gemm_quant(
+                            self.qmode,
+                            v_q,
+                            v_s,
+                            *v_b,
+                            &z_b[..b_len * d],
+                            &mut gqa_v_b[..b_len * kv_dim],
+                            b_len,
+                            kv_dim,
+                            d,
+                        );
+
+                        for t_tok in 0..b_len {
+                            let p = *pos;
+                            let p_slot = p.min(mc - 1);
+                            let seq_len = (p + 1).min(mc);
+                            let ct = &self.cos_tab[p_slot * half..(p_slot + 1) * half];
+                            let st_tab = &self.sin_tab[p_slot * half..(p_slot + 1) * half];
+
+                            let qt = &mut gqa_q_b[t_tok * q_dim..(t_tok + 1) * q_dim];
+                            let kt = &mut gqa_k_b[t_tok * kv_dim..(t_tok + 1) * kv_dim];
+                            let vt = &gqa_v_b[t_tok * kv_dim..(t_tok + 1) * kv_dim];
+                            let y_in = &mut y_in_b[t_tok * q_dim..(t_tok + 1) * q_dim];
+
+                            // Split-half RoPE on Q
+                            for h in 0..n_heads {
+                                let base = h * hd;
+                                for j in 0..half {
+                                    let x0 = qt[base + j];
+                                    let x1 = qt[base + j + half];
+                                    qt[base + j] = x0 * ct[j] - x1 * st_tab[j];
+                                    qt[base + j + half] = x1 * ct[j] + x0 * st_tab[j];
+                                }
+                            }
+                            // Split-half RoPE on K + store K, V into cache
+                            for kh in 0..n_kv {
+                                let base = kh * hd;
+                                let kc_off = kh * mc * hd + p_slot * hd;
+                                for j in 0..half {
+                                    let x0 = kt[base + j];
+                                    let x1 = kt[base + j + half];
+                                    k_cache[kc_off + j] = x0 * ct[j] - x1 * st_tab[j];
+                                    k_cache[kc_off + j + half] = x1 * ct[j] + x0 * st_tab[j];
+                                }
+                                v_cache[kc_off..kc_off + hd].copy_from_slice(&vt[base..base + hd]);
+                            }
+
+                            // Causal GQA attention
+                            for h in 0..n_heads {
+                                let kh = h / groups;
+                                let qh = &qt[h * hd..(h + 1) * hd];
+                                let kc_base = kh * mc * hd;
+                                let mut max_s = -1e30f32;
+                                for t in 0..seq_len {
+                                    let k_row = &k_cache[kc_base + t * hd..kc_base + (t + 1) * hd];
+                                    let mut dot = 0.0f32;
+                                    for j in 0..hd {
+                                        dot += qh[j] * k_row[j];
+                                    }
+                                    let sv = dot * inv_sqrt_d;
+                                    sc.scores[t] = sv;
+                                    if sv > max_s {
+                                        max_s = sv;
+                                    }
+                                }
+                                let mut sum_e = 0.0f32;
+                                for t in 0..seq_len {
+                                    let e = (sc.scores[t] - max_s).exp();
+                                    sc.scores[t] = e;
+                                    sum_e += e;
+                                }
+                                let inv_e = 1.0f32 / (sum_e + 1e-9);
+                                let yh = &mut y_in[h * hd..(h + 1) * hd];
+                                yh.fill(0.0);
+                                for t in 0..seq_len {
+                                    let w_att = sc.scores[t] * inv_e;
+                                    let v_row = &v_cache[kc_base + t * hd..kc_base + (t + 1) * hd];
+                                    for j in 0..hd {
+                                        yh[j] += w_att * v_row[j];
+                                    }
+                                }
+                            }
+                            *pos = (p + 1).min(mc - 1);
+                        }
+
+                        self.backend.gemm_quant(
+                            self.qmode,
+                            out_q,
+                            out_s,
+                            None,
+                            &y_in_b[..b_len * q_dim],
+                            &mut proj_b[..b_len * d],
+                            b_len,
+                            d,
+                            q_dim,
+                        );
+                        for idx in 0..(b_len * d) {
+                            x_b[idx] += proj_b[idx];
+                        }
+                    }
                     _ => return Err(format!("LayerState / MixerWeights mismatch at L{i}")),
                 }
 
@@ -1471,34 +1795,36 @@ impl<'a, B: ComputeBackend> ArchipielagoEngine<'a, B> {
                         lw.f_norm,
                         &mut z_b[t * d..(t + 1) * d],
                     );
-                    self.backend.gemv_f32(
-                        lw.router_w,
-                        None,
-                        &z_b[t * d..(t + 1) * d],
-                        &mut sc.r_log,
-                        n_exp,
-                        d,
-                    );
-                    let (mut e0, mut e1) = (0usize, 1usize);
-                    let (mut s0, mut s1) = (-1e30f32, -1e30f32);
-                    for e in 0..n_exp {
-                        let sc_v = sc.r_log[e] + lw.exp_bias[e];
-                        if sc_v > s0 {
-                            s1 = s0;
-                            e1 = e0;
-                            s0 = sc_v;
-                            e0 = e;
-                        } else if sc_v > s1 {
-                            s1 = sc_v;
-                            e1 = e;
+                    if n_exp > 0 {
+                        self.backend.gemv_f32(
+                            lw.router_w,
+                            None,
+                            &z_b[t * d..(t + 1) * d],
+                            &mut sc.r_log,
+                            n_exp,
+                            d,
+                        );
+                        let (mut e0, mut e1) = (0usize, 1usize);
+                        let (mut s0, mut s1) = (-1e30f32, -1e30f32);
+                        for e in 0..n_exp {
+                            let sc_v = sc.r_log[e] + lw.exp_bias[e];
+                            if sc_v > s0 {
+                                s1 = s0;
+                                e1 = e0;
+                                s0 = sc_v;
+                                e0 = e;
+                            } else if sc_v > s1 {
+                                s1 = sc_v;
+                                e1 = e;
+                            }
                         }
+                        let mx = s0.max(s1);
+                        let p0_raw = (s0 - mx).exp();
+                        let p1_raw = (s1 - mx).exp();
+                        let inv_p = 1.0f32 / (p0_raw + p1_raw + 1e-9);
+                        exp_buckets[e0].push((t, p0_raw * inv_p));
+                        exp_buckets[e1].push((t, p1_raw * inv_p));
                     }
-                    let mx = s0.max(s1);
-                    let p0_raw = (s0 - mx).exp();
-                    let p1_raw = (s1 - mx).exp();
-                    let inv_p = 1.0f32 / (p0_raw + p1_raw + 1e-9);
-                    exp_buckets[e0].push((t, p0_raw * inv_p));
-                    exp_buckets[e1].push((t, p1_raw * inv_p));
                 }
 
                 // Batched Shared SwiGLU

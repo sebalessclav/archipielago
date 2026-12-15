@@ -1,8 +1,10 @@
 use archipielago_core::{ArchipielagoEngine, GpuResidentEngine, LraState, SamplerConfig, Scratch};
 use archipielago_hal::ComputeBackend;
-use archipielago_tok::{BpeTokenizer, BOS_ID, EOS_ID};
+use archipielago_tok::BpeTokenizer;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+
+use crate::chat;
 
 fn json_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 8);
@@ -18,32 +20,6 @@ fn json_escape(s: &str) -> String {
         }
     }
     out
-}
-
-fn extract_json_str(body: &str, key: &str) -> Option<String> {
-    let pat = format!("\"{key}\"");
-    let start = body.find(&pat)? + pat.len();
-    let rest = body[start..].trim_start();
-    let rest = rest.strip_prefix(':')?.trim_start();
-    let rest = rest.strip_prefix('"')?;
-    let mut out = String::new();
-    let mut chars = rest.chars();
-    while let Some(c) = chars.next() {
-        match c {
-            '\\' => match chars.next() {
-                Some('n') => out.push('\n'),
-                Some('r') => out.push('\r'),
-                Some('t') => out.push('\t'),
-                Some('"') => out.push('"'),
-                Some('\\') => out.push('\\'),
-                Some(other) => out.push(other),
-                None => break,
-            },
-            '"' => return Some(out),
-            other => out.push(other),
-        }
-    }
-    None
 }
 
 fn extract_json_f32(body: &str, key: &str) -> Option<f32> {
@@ -65,19 +41,6 @@ fn extract_json_bool(body: &str, key: &str) -> bool {
         }
     }
     false
-}
-
-fn extract_last_chat_content(body: &str) -> Option<String> {
-    // Finds the last `"content": "..."` inside OpenAI messages array
-    let pat = "\"content\"";
-    let mut last_idx = None;
-    let mut search_from = 0;
-    while let Some(pos) = body[search_from..].find(pat) {
-        last_idx = Some(search_from + pos);
-        search_from += pos + pat.len();
-    }
-    let idx = last_idx?;
-    extract_json_str(&body[idx..], "content")
 }
 
 fn send_json(stream: &mut TcpStream, status: &str, json: &str) {
@@ -103,6 +66,7 @@ pub fn run_server<B: ComputeBackend>(
     let is_mmap = engine.cart.is_mmap();
     let mut st = LraState::new(cfg);
     let mut sc = Scratch::new(cfg);
+    let limit = chat::context_limit(cfg.layer_types.contains(&3), &cfg.local_windows, usize::MAX);
 
     println!("=== ARCHIPIELAGO v0.9 OPENAI-COMPATIBLE API SERVER ===");
     println!("  Listen     : http://{addr}");
@@ -176,11 +140,6 @@ pub fn run_server<B: ComputeBackend>(
             }
             ("POST", "/v1/completions") | ("POST", "/v1/chat/completions") => {
                 let is_chat = path == "/v1/chat/completions";
-                let prompt = if is_chat {
-                    extract_last_chat_content(&body).unwrap_or_default()
-                } else {
-                    extract_json_str(&body, "prompt").unwrap_or_default()
-                };
                 let max_tokens = extract_json_f32(&body, "max_tokens")
                     .map(|v| v.max(1.0) as usize)
                     .unwrap_or(48);
@@ -193,9 +152,14 @@ pub fn run_server<B: ComputeBackend>(
                     rep_penalty,
                     ..Default::default()
                 };
+                let prompt = match chat::build(tok, &model_id, &body, is_chat, max_tokens, limit) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        send_json(&mut stream, "400 Bad Request", &format!("{{\"error\":\"{}\"}}", json_escape(&e)));
+                        continue;
+                    }
+                };
                 st.reset();
-                let mut pids = vec![BOS_ID];
-                pids.extend(tok.encode(&prompt));
 
                 if want_stream {
                     let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n";
@@ -203,13 +167,16 @@ pub fn run_server<B: ComputeBackend>(
                         continue;
                     }
                     let _ = engine.generate_stream(
-                        &pids,
+                        &prompt.ids,
                         &mut st,
                         &mut sc,
-                        max_tokens,
-                        EOS_ID,
+                        prompt.max_tokens,
+                        prompt.eos,
                         scfg,
                         |tid| {
+                            if prompt.is_stop(tid) {
+                                return false;
+                            }
                             let piece = json_escape(&tok.decode(&[tid]));
                             let chunk = if is_chat {
                                 format!(
@@ -228,7 +195,7 @@ pub fn run_server<B: ComputeBackend>(
                     let _ = stream.write_all(b"data: [DONE]\n\n");
                     let _ = stream.flush();
                 } else {
-                    match engine.generate_stream(&pids, &mut st, &mut sc, max_tokens, EOS_ID, scfg, |_| true) {
+                    match engine.generate_stream(&prompt.ids, &mut st, &mut sc, prompt.max_tokens, prompt.eos, scfg, |tid| !prompt.is_stop(tid)) {
                         Ok((out_ids, stats)) => {
                             let txt = json_escape(&tok.decode(&out_ids));
                             let tps = if stats.decode_ms > 0.01 {
@@ -238,17 +205,19 @@ pub fn run_server<B: ComputeBackend>(
                             };
                             let json = if is_chat {
                                 format!(
-                                    "{{\"object\":\"chat.completion\",\"model\":\"{}\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":\"{txt}\"}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"decode_tok_s\":{:.1}}}}}",
+                                    "{{\"object\":\"chat.completion\",\"model\":\"{}\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":\"{txt}\"}},\"finish_reason\":\"{}\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"decode_tok_s\":{:.1}}}}}",
                                     json_escape(&model_id),
-                                    pids.len(),
+                                    prompt.finish_reason(&out_ids),
+                                    prompt.ids.len(),
                                     out_ids.len(),
                                     tps
                                 )
                             } else {
                                 format!(
-                                    "{{\"object\":\"text_completion\",\"model\":\"{}\",\"choices\":[{{\"index\":0,\"text\":\"{txt}\",\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"decode_tok_s\":{:.1}}}}}",
+                                    "{{\"object\":\"text_completion\",\"model\":\"{}\",\"choices\":[{{\"index\":0,\"text\":\"{txt}\",\"finish_reason\":\"{}\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"decode_tok_s\":{:.1}}}}}",
                                     json_escape(&model_id),
-                                    pids.len(),
+                                    prompt.finish_reason(&out_ids),
+                                    prompt.ids.len(),
                                     out_ids.len(),
                                     tps
                                 )
@@ -281,7 +250,9 @@ pub fn run_server_gpu(
     let model_id = gpu.cart.header.abi.clone();
     let backend_name = format!("Full-GPU OpenCL ({})", gpu.device_name);
     let is_mmap = gpu.cart.is_mmap();
-    let state_bytes = LraState::new(&gpu.cart.header.config).state_bytes();
+    let cfg = &gpu.cart.header.config;
+    let state_bytes = LraState::new(cfg).state_bytes();
+    let limit = chat::context_limit(cfg.layer_types.contains(&3), &cfg.local_windows, 2048);
 
     println!("=== ARCHIPIELAGO v0.9 OPENAI-COMPATIBLE API SERVER (FULL-GPU) ===");
     println!("  Listen     : http://{addr}");
@@ -355,23 +326,23 @@ pub fn run_server_gpu(
             }
             ("POST", "/v1/completions") | ("POST", "/v1/chat/completions") => {
                 let is_chat = path == "/v1/chat/completions";
-                let prompt = if is_chat {
-                    extract_last_chat_content(&body).unwrap_or_default()
-                } else {
-                    extract_json_str(&body, "prompt").unwrap_or_default()
-                };
                 let max_tokens = extract_json_f32(&body, "max_tokens")
                     .map(|v| v.max(1.0) as usize)
                     .unwrap_or(48);
                 let want_stream = extract_json_bool(&body, "stream");
 
+                let prompt = match chat::build(tok, &model_id, &body, is_chat, max_tokens, limit) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        send_json(&mut stream, "400 Bad Request", &format!("{{\"error\":\"{}\"}}", json_escape(&e)));
+                        continue;
+                    }
+                };
                 gpu.reset_state();
-                let mut pids = vec![BOS_ID];
-                pids.extend(tok.encode(&prompt));
 
                 let mut cur = 0usize;
-                for (idx, &tid) in pids.iter().enumerate() {
-                    cur = gpu.step_token_argmax(tid, idx + 1 == pids.len());
+                for (idx, &tid) in prompt.ids.iter().enumerate() {
+                    cur = gpu.step_token_argmax(tid, idx + 1 == prompt.ids.len());
                 }
 
                 if want_stream {
@@ -379,11 +350,11 @@ pub fn run_server_gpu(
                     if stream.write_all(hdr.as_bytes()).is_err() {
                         continue;
                     }
-                    if cur != EOS_ID {
-                        for step_i in 0..max_tokens {
+                    if !prompt.is_stop(cur) {
+                        for step_i in 0..prompt.max_tokens {
                             if step_i > 0 {
                                 cur = gpu.step_token_argmax(cur, true);
-                                if cur == EOS_ID {
+                                if prompt.is_stop(cur) {
                                     break;
                                 }
                             }
@@ -408,12 +379,12 @@ pub fn run_server_gpu(
                     let _ = stream.flush();
                 } else {
                     let t_dec = std::time::Instant::now();
-                    let mut out_ids = Vec::with_capacity(max_tokens);
-                    if cur != EOS_ID {
+                    let mut out_ids = Vec::with_capacity(prompt.max_tokens);
+                    if !prompt.is_stop(cur) {
                         out_ids.push(cur);
-                        for _ in 1..max_tokens {
+                        for _ in 1..prompt.max_tokens {
                             cur = gpu.step_token_argmax(cur, true);
-                            if cur == EOS_ID {
+                            if prompt.is_stop(cur) {
                                 break;
                             }
                             out_ids.push(cur);
@@ -424,13 +395,13 @@ pub fn run_server_gpu(
                     let txt = json_escape(&tok.decode(&out_ids));
                     let json = if is_chat {
                         format!(
-                            "{{\"object\":\"chat.completion\",\"model\":\"{}\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":\"{txt}\"}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"decode_tok_s\":{:.1}}}}}",
-                            json_escape(&model_id), pids.len(), out_ids.len(), tps
+                            "{{\"object\":\"chat.completion\",\"model\":\"{}\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":\"{txt}\"}},\"finish_reason\":\"{}\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"decode_tok_s\":{:.1}}}}}",
+                            json_escape(&model_id), prompt.finish_reason(&out_ids), prompt.ids.len(), out_ids.len(), tps
                         )
                     } else {
                         format!(
-                            "{{\"object\":\"text_completion\",\"model\":\"{}\",\"choices\":[{{\"index\":0,\"text\":\"{txt}\",\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"decode_tok_s\":{:.1}}}}}",
-                            json_escape(&model_id), pids.len(), out_ids.len(), tps
+                            "{{\"object\":\"text_completion\",\"model\":\"{}\",\"choices\":[{{\"index\":0,\"text\":\"{txt}\",\"finish_reason\":\"{}\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"decode_tok_s\":{:.1}}}}}",
+                            json_escape(&model_id), prompt.finish_reason(&out_ids), prompt.ids.len(), out_ids.len(), tps
                         )
                     };
                     send_json(&mut stream, "200 OK", &json);
