@@ -569,6 +569,53 @@ unsafe fn quantize_x_q8_0(x: *const f32, k: usize, xq: *mut i8, xs: *mut f32, xb
     }
 }
 
+/// 2-row VPMADDUBSW Q4_0 x Q8_0 dot product: loads xv, xs, xbias ONCE for 2 rows (zero register spill).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn dot2_q4_q8_avx2(
+    q0: *const u8, s0: *const f32,
+    q1: *const u8, s1: *const f32,
+    xq: *const i8,
+    xs: *const f32,
+    xbias: *const i32,
+    k: usize,
+) -> (f32, f32) {
+    use std::arch::x86_64::*;
+    let nb = k >> 5;
+    let mask_lo = _mm_set1_epi8(0x0F);
+    let ones16 = _mm256_set1_epi16(1);
+    let mut acc0 = _mm256_setzero_ps();
+    let mut acc1 = _mm256_setzero_ps();
+    let mut bc0 = 0.0f32;
+    let mut bc1 = 0.0f32;
+    for b in 0..nb {
+        let xsb = *xs.add(b);
+        let xbb = *xbias.add(b) as f32;
+        let sc0 = *s0.add(b) * xsb;
+        let sc1 = *s1.add(b) * xsb;
+        let xv = _mm256_loadu_si256(xq.add(b * 32) as *const __m256i);
+
+        let pk0 = _mm_loadu_si128(q0.add(b * 16) as *const __m128i);
+        let w0 = _mm256_set_m128i(
+            _mm_and_si128(_mm_srli_epi16(pk0, 4), mask_lo),
+            _mm_and_si128(pk0, mask_lo),
+        );
+        let p0 = _mm256_madd_epi16(_mm256_maddubs_epi16(w0, xv), ones16);
+        acc0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p0), _mm256_set1_ps(sc0), acc0);
+        bc0 += xbb * sc0;
+
+        let pk1 = _mm_loadu_si128(q1.add(b * 16) as *const __m128i);
+        let w1 = _mm256_set_m128i(
+            _mm_and_si128(_mm_srli_epi16(pk1, 4), mask_lo),
+            _mm_and_si128(pk1, mask_lo),
+        );
+        let p1 = _mm256_madd_epi16(_mm256_maddubs_epi16(w1, xv), ones16);
+        acc1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p1), _mm256_set1_ps(sc1), acc1);
+        bc1 += xbb * sc1;
+    }
+    (hsum256_ps(acc0) - bc0, hsum256_ps(acc1) - bc1)
+}
+
 /// Blazing-fast VPMADDUBSW Q4_0 x Q8_0 dot product (32 MACs per instruction, 0 inner-loop hsums).
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2", enable = "fma")]
@@ -775,7 +822,22 @@ unsafe fn compute_gemv_rows(
                 let xs_ptr = xs.as_mut_ptr() as *mut f32;
                 let xb_ptr = xbias.as_mut_ptr() as *mut i32;
                 quantize_x_q8_0(x, k, xq_ptr, xs_ptr, xb_ptr);
-                for o in r_start..r_end {
+                let mut o = r_start;
+                while o + 2 <= r_end {
+                    let (mut v0, mut v1) = dot2_q4_q8_avx2(
+                        q.add(o * q_stride), s.add(o * nb),
+                        q.add((o + 1) * q_stride), s.add((o + 1) * nb),
+                        xq_ptr, xs_ptr, xb_ptr, k,
+                    );
+                    if let Some(b) = bias {
+                        v0 += *b.add(o);
+                        v1 += *b.add(o + 1);
+                    }
+                    *y.add(o) = v0;
+                    *y.add(o + 1) = v1;
+                    o += 2;
+                }
+                while o < r_end {
                     let mut v = dot_q4_q8_avx2(
                         q.add(o * q_stride),
                         s.add(o * nb),
@@ -786,6 +848,7 @@ unsafe fn compute_gemv_rows(
                     );
                     if let Some(b) = bias { v += *b.add(o); }
                     *y.add(o) = v;
+                    o += 1;
                 }
                 return;
             }

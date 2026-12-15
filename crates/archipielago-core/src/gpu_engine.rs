@@ -1074,6 +1074,217 @@ __kernel void moe_all_dn_combine_q4(
         x[o] += s_sh + route_prob[0] * s_e0 + route_prob[1] * s_e1;
     }
 }
+
+// ==================== v1.0 TURBO 4-ROW SHARED-X KERNELS (4x-8x FEWER GLOBAL X READS) ====================
+__kernel void gemv_i8_4row_gen(
+    __global const char* q,
+    __global const float* s,
+    __global const float* bias,
+    int has_bias,
+    int add_residual,
+    __global const float* x,
+    __global float* y,
+    int m,
+    int k
+) {
+    __local float lx[1024];
+    __local float lacc[64];
+    int base_o = get_group_id(0) * 4;
+    int lid = get_local_id(0);
+    for (int i = lid; i < k; i += 64) {
+        lx[i] = x[i];
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    int sub = lid >> 4;
+    int lane = lid & 15;
+    int o = base_o + sub;
+    float acc = 0.0f;
+    if (o < m) {
+        __global const char4* row4 = (__global const char4*)(q + (long)o * k);
+        int k4 = k >> 2;
+        for (int i = lane; i < k4; i += 16) {
+            char4 qv = row4[i];
+            int idx = i << 2;
+            acc += ((float)qv.x) * lx[idx] + ((float)qv.y) * lx[idx + 1]
+                 + ((float)qv.z) * lx[idx + 2] + ((float)qv.w) * lx[idx + 3];
+        }
+    }
+    lacc[lid] = acc;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (lane < 8) lacc[lid] += lacc[lid + 8];
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (lane < 4) lacc[lid] += lacc[lid + 4];
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (lane < 2) lacc[lid] += lacc[lid + 2];
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (lane == 0 && o < m) {
+        float v = (lacc[lid] + lacc[lid + 1]) * s[o];
+        if (has_bias) v += bias[o];
+        if (add_residual) y[o] += v; else y[o] = v;
+    }
+}
+
+__kernel void gemv_q4_4row_gen(
+    __global const uchar* q,
+    __global const float* s,
+    __global const float* bias,
+    int has_bias,
+    int add_residual,
+    __global const float* x,
+    __global float* y,
+    int m,
+    int k
+) {
+    __local float lx[1024];
+    __local float lacc[64];
+    int base_o = get_group_id(0) * 4;
+    int lid = get_local_id(0);
+    for (int i = lid; i < k; i += 64) {
+        lx[i] = x[i];
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    int sub = lid >> 4;
+    int lane = lid & 15;
+    int o = base_o + sub;
+    int nb = k >> 5;
+    float acc = 0.0f;
+    if (o < m) {
+        __global const uchar* row_q = q + (long)o * (nb << 4);
+        __global const float* row_s = s + (long)o * nb;
+        for (int b = 0; b < nb; b++) {
+            uchar byte = row_q[(b << 4) + lane];
+            float sc = row_s[b];
+            int base = b << 5;
+            float lo = (float)((int)(byte & 0x0Fu) - 8);
+            float hi = (float)((int)((byte >> 4) & 0x0Fu) - 8);
+            acc += (lo * lx[base + lane] + hi * lx[base + 16 + lane]) * sc;
+        }
+    }
+    lacc[lid] = acc;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (lane < 8) lacc[lid] += lacc[lid + 8];
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (lane < 4) lacc[lid] += lacc[lid + 4];
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (lane < 2) lacc[lid] += lacc[lid + 2];
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (lane == 0 && o < m) {
+        float v = lacc[lid] + lacc[lid + 1];
+        if (has_bias) v += bias[o];
+        if (add_residual) y[o] += v; else y[o] = v;
+    }
+}
+
+// 4-pair-per-workgroup Dense SwiGLU Up-Projection (caches z[0..d] ONCE for 8 rows = 4 gate + 4 up!)
+__kernel void dense_swiglu_up_i8_4row(
+    __global const char* sh_q,
+    __global const float* sh_s,
+    __global const float* z,
+    __global float* sh_mid,
+    int h_sh,
+    int d
+) {
+    __local float lx[1024];
+    __local float lg[64];
+    __local float lu[64];
+    int base_o = get_group_id(0) * 4;
+    int lid = get_local_id(0);
+    for (int i = lid; i < d; i += 64) {
+        lx[i] = z[i];
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    int sub = lid >> 4;
+    int lane = lid & 15;
+    int o = base_o + sub;
+    float ag = 0.0f;
+    float au = 0.0f;
+    if (o < h_sh) {
+        __global const char4* rg = (__global const char4*)(sh_q + (long)o * d);
+        __global const char4* ru = (__global const char4*)(sh_q + (long)(h_sh + o) * d);
+        int d4 = d >> 2;
+        for (int i = lane; i < d4; i += 16) {
+            int idx = i << 2;
+            float x0 = lx[idx], x1 = lx[idx + 1], x2 = lx[idx + 2], x3 = lx[idx + 3];
+            char4 qg = rg[i];
+            char4 qu = ru[i];
+            ag += ((float)qg.x) * x0 + ((float)qg.y) * x1 + ((float)qg.z) * x2 + ((float)qg.w) * x3;
+            au += ((float)qu.x) * x0 + ((float)qu.y) * x1 + ((float)qu.z) * x2 + ((float)qu.w) * x3;
+        }
+    }
+    lg[lid] = ag;
+    lu[lid] = au;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (lane < 8) { lg[lid] += lg[lid + 8]; lu[lid] += lu[lid + 8]; }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (lane < 4) { lg[lid] += lg[lid + 4]; lu[lid] += lu[lid + 4]; }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (lane < 2) { lg[lid] += lg[lid + 2]; lu[lid] += lu[lid + 2]; }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (lane == 0 && o < h_sh) {
+        float g = (lg[lid] + lg[lid + 1]) * sh_s[o];
+        float u = (lu[lid] + lu[lid + 1]) * sh_s[h_sh + o];
+        sh_mid[o] = silu_f(g) * u;
+    }
+}
+
+__kernel void dense_swiglu_up_q4_4row(
+    __global const uchar* sh_q,
+    __global const float* sh_s,
+    __global const float* z,
+    __global float* sh_mid,
+    int h_sh,
+    int d
+) {
+    __local float lx[1024];
+    __local float lg[64];
+    __local float lu[64];
+    int base_o = get_group_id(0) * 4;
+    int lid = get_local_id(0);
+    for (int i = lid; i < d; i += 64) {
+        lx[i] = z[i];
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    int sub = lid >> 4;
+    int lane = lid & 15;
+    int o = base_o + sub;
+    int nb = d >> 5;
+    int row_qb = nb << 4;
+    float ag = 0.0f;
+    float au = 0.0f;
+    if (o < h_sh) {
+        __global const uchar* rg = sh_q + (long)o * row_qb;
+        __global const uchar* ru = sh_q + (long)(h_sh + o) * row_qb;
+        __global const float* sg = sh_s + (long)o * nb;
+        __global const float* su = sh_s + (long)(h_sh + o) * nb;
+        for (int b = 0; b < nb; b++) {
+            int base = b << 5;
+            float xlo = lx[base + lane];
+            float xhi = lx[base + 16 + lane];
+            uchar bg = rg[(b << 4) + lane];
+            uchar bu = ru[(b << 4) + lane];
+            ag += (((float)((int)(bg & 0x0Fu) - 8)) * xlo + ((float)((int)((bg >> 4) & 0x0Fu) - 8)) * xhi) * sg[b];
+            au += (((float)((int)(bu & 0x0Fu) - 8)) * xlo + ((float)((int)((bu >> 4) & 0x0Fu) - 8)) * xhi) * su[b];
+        }
+    }
+    lg[lid] = ag;
+    lu[lid] = au;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (lane < 8) { lg[lid] += lg[lid + 8]; lu[lid] += lu[lid + 8]; }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (lane < 4) { lg[lid] += lg[lid + 4]; lu[lid] += lu[lid + 4]; }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (lane < 2) { lg[lid] += lg[lid + 2]; lu[lid] += lu[lid + 2]; }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (lane == 0 && o < h_sh) {
+        float g = lg[lid] + lg[lid + 1];
+        float u = lu[lid] + lu[lid + 1];
+        sh_mid[o] = silu_f(g) * u;
+    }
+}
 "#;
 
 #[cfg(any(windows, unix))]
@@ -1129,6 +1340,8 @@ pub struct GpuResidentEngine<'a> {
     k_emb: ClKernel,
     k_rmsnorm: ClKernel,
     k_gemv_i8: ClKernel,
+    k_gemv_4row: ClKernel,
+    k_dense_up_4row: ClKernel,
     k_gemv_silu: ClKernel,
     k_head_4row: ClKernel,
     k_ffn_norm_router: ClKernel,
@@ -1257,6 +1470,8 @@ impl<'a> GpuResidentEngine<'a> {
         let k_emb = mk_k("emb_lookup_i8")?;
         let k_rmsnorm = mk_k("rmsnorm_f32")?;
         let k_gemv_i8 = mk_k(if is_q4 { "gemv_q4_coop" } else { "gemv_i8_coop" })?;
+        let k_gemv_4row = mk_k(if is_q4 { "gemv_q4_4row_gen" } else { "gemv_i8_4row_gen" })?;
+        let k_dense_up_4row = mk_k(if is_q4 { "dense_swiglu_up_q4_4row" } else { "dense_swiglu_up_i8_4row" })?;
         let k_gemv_silu = mk_k(if is_q4 { "gemv_q4_silu_coop" } else { "gemv_i8_silu_coop" })?;
         let k_head_4row = mk_k(if is_q4 { "gemv_q4_head_4row" } else { "gemv_i8_head_4row" })?;
         let k_ffn_norm_router = mk_k("ffn_norm_and_router")?;
@@ -1436,7 +1651,7 @@ impl<'a> GpuResidentEngine<'a> {
 
         Ok(Self {
             cart, device_name, vram_mib, api, ctx, queue, prog, all_mems,
-            k_emb, k_rmsnorm, k_gemv_i8, k_gemv_silu, k_head_4row, k_ffn_norm_router,
+            k_emb, k_rmsnorm, k_gemv_i8, k_gemv_4row, k_dense_up_4row, k_gemv_silu, k_head_4row, k_ffn_norm_router,
             k_moe_up, k_moe_dn, k_dn_ab, k_rg_conv, k_rg_rec, k_dn_conv, k_dn_heads,
             k_la_heads, k_la_meta, k_gqa_kv, k_gqa_heads, k_gqa_meta, k_argmax,
             emb_q, emb_s, norm_w, head_q, head_s, cos_tab, sin_tab, dummy_bias, layers,
@@ -1505,6 +1720,20 @@ impl<'a> GpuResidentEngine<'a> {
     #[inline(always)]
     unsafe fn run_gemv_i8(&self, q: ClMem, s: ClMem, bias: Option<ClMem>, add_res: bool, x: ClMem, y: ClMem, m: usize, k: usize) {
         let (bm, hb) = match bias { Some(b) => (b, 1), None => (self.dummy_bias, 0) };
+        if k <= 1024 && (k & 3) == 0 && m >= 64 {
+            let n_groups = (m + 3) / 4;
+            self.arg_mem(self.k_gemv_4row, 0, q);
+            self.arg_mem(self.k_gemv_4row, 1, s);
+            self.arg_mem(self.k_gemv_4row, 2, bm);
+            self.arg_i32(self.k_gemv_4row, 3, hb);
+            self.arg_i32(self.k_gemv_4row, 4, if add_res { 1 } else { 0 });
+            self.arg_mem(self.k_gemv_4row, 5, x);
+            self.arg_mem(self.k_gemv_4row, 6, y);
+            self.arg_i32(self.k_gemv_4row, 7, m as c_int);
+            self.arg_i32(self.k_gemv_4row, 8, k as c_int);
+            self.run_1d(self.k_gemv_4row, n_groups * 64, Some(64));
+            return;
+        }
         self.arg_mem(self.k_gemv_i8, 0, q);
         self.arg_mem(self.k_gemv_i8, 1, s);
         self.arg_mem(self.k_gemv_i8, 2, bm);
@@ -1697,21 +1926,32 @@ impl<'a> GpuResidentEngine<'a> {
 
                 if cfg.num_experts == 0 {
                     self.run_rmsnorm(self.x, lw.f_norm, self.z, d);
-                    self.arg_mem(self.k_moe_up, 0, lw.sh_up_q);
-                    self.arg_mem(self.k_moe_up, 1, lw.sh_up_s);
-                    self.arg_mem(self.k_moe_up, 2, lw.w_up_q);
-                    self.arg_mem(self.k_moe_up, 3, lw.w_up_s);
-                    self.arg_mem(self.k_moe_up, 4, self.route_idx);
-                    self.arg_i32(self.k_moe_up, 5, 0);
-                    self.arg_i32(self.k_moe_up, 6, 0);
-                    self.arg_mem(self.k_moe_up, 7, self.z);
-                    self.arg_mem(self.k_moe_up, 8, self.sh_mid);
-                    self.arg_mem(self.k_moe_up, 9, self.ex_m0);
-                    self.arg_mem(self.k_moe_up, 10, self.ex_m1);
-                    self.arg_i32(self.k_moe_up, 11, h_sh as c_int);
-                    self.arg_i32(self.k_moe_up, 12, 0);
-                    self.arg_i32(self.k_moe_up, 13, d as c_int);
-                    self.run_1d(self.k_moe_up, h_sh * 32, Some(32));
+                    if d <= 1024 && (d & 3) == 0 {
+                        let n_groups = (h_sh + 3) / 4;
+                        self.arg_mem(self.k_dense_up_4row, 0, lw.sh_up_q);
+                        self.arg_mem(self.k_dense_up_4row, 1, lw.sh_up_s);
+                        self.arg_mem(self.k_dense_up_4row, 2, self.z);
+                        self.arg_mem(self.k_dense_up_4row, 3, self.sh_mid);
+                        self.arg_i32(self.k_dense_up_4row, 4, h_sh as c_int);
+                        self.arg_i32(self.k_dense_up_4row, 5, d as c_int);
+                        self.run_1d(self.k_dense_up_4row, n_groups * 64, Some(64));
+                    } else {
+                        self.arg_mem(self.k_moe_up, 0, lw.sh_up_q);
+                        self.arg_mem(self.k_moe_up, 1, lw.sh_up_s);
+                        self.arg_mem(self.k_moe_up, 2, lw.w_up_q);
+                        self.arg_mem(self.k_moe_up, 3, lw.w_up_s);
+                        self.arg_mem(self.k_moe_up, 4, self.route_idx);
+                        self.arg_i32(self.k_moe_up, 5, 0);
+                        self.arg_i32(self.k_moe_up, 6, 0);
+                        self.arg_mem(self.k_moe_up, 7, self.z);
+                        self.arg_mem(self.k_moe_up, 8, self.sh_mid);
+                        self.arg_mem(self.k_moe_up, 9, self.ex_m0);
+                        self.arg_mem(self.k_moe_up, 10, self.ex_m1);
+                        self.arg_i32(self.k_moe_up, 11, h_sh as c_int);
+                        self.arg_i32(self.k_moe_up, 12, 0);
+                        self.arg_i32(self.k_moe_up, 13, d as c_int);
+                        self.run_1d(self.k_moe_up, h_sh * 32, Some(32));
+                    }
                     self.run_gemv_i8(lw.sh_dn_q, lw.sh_dn_s, None, true, self.sh_mid, self.x, d, h_sh);
                     continue;
                 }
@@ -1818,7 +2058,8 @@ impl<'a> Drop for GpuResidentEngine<'a> {
                 (self.api.release_mem_object)(m);
             }
             for &k in &[
-                self.k_emb, self.k_rmsnorm, self.k_gemv_i8, self.k_gemv_silu, self.k_head_4row,
+                self.k_emb, self.k_rmsnorm, self.k_gemv_i8, self.k_gemv_4row, self.k_dense_up_4row,
+                self.k_gemv_silu, self.k_head_4row,
                 self.k_ffn_norm_router, self.k_moe_up, self.k_moe_dn, self.k_dn_ab,
                 self.k_rg_conv, self.k_rg_rec, self.k_dn_conv, self.k_dn_heads,
                 self.k_la_heads, self.k_la_meta, self.k_gqa_kv, self.k_gqa_heads, self.k_gqa_meta,

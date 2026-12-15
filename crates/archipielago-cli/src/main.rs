@@ -13,7 +13,7 @@ use std::io::{self, BufRead, Write};
 use std::time::Instant;
 
 fn usage() {
-    eprintln!("ARCHIPIELAGO v0.9 — Universal Edge AI Runtime & Native Trainer (CPU + GPU, Zero Python)");
+    eprintln!("ARCHIPIELAGO v1.0.0 — Universal Edge AI Runtime & Native Trainer (CPU + GPU, Zero Python)");
     eprintln!();
     eprintln!("Quick Start:");
     eprintln!("  archipielago run <model.dwc>                    Interactive offline coding chat");
@@ -207,7 +207,7 @@ fn main() {
                 let dt_pre = t_pre.elapsed().as_secs_f64();
                 let pre_tps = (prefill_len as f64) / dt_pre;
 
-                println!("=== ARCHIPIELAGO v0.7 FULL-GPU RESIDENT BENCHMARK ===");
+                println!("=== ARCHIPIELAGO v1.0.0 FULL-GPU RESIDENT BENCHMARK ===");
                 println!(
                     "  Cartridge  : {} ({:.2} MiB, {}, {backing_str})",
                     cart.header.abi,
@@ -396,7 +396,7 @@ fn main() {
             let dt_pre = t_pre.elapsed().as_secs_f64();
             let pre_tps = (prefill_len as f64) / dt_pre;
 
-            println!("=== ARCHIPIELAGO v0.5 NATIVE BENCHMARK ===");
+            println!("=== ARCHIPIELAGO v1.0.0 NATIVE BENCHMARK ===");
             println!(
                 "  Cartridge  : {} ({:.2} MiB, {}, {backing_str})",
                 cart.header.abi,
@@ -589,7 +589,7 @@ fn main() {
                 eprintln!("Trainer init error: {e}");
                 std::process::exit(1);
             });
-            println!("=== ARCHIPIELAGO v0.9 NATIVE ON-DEVICE TRAINER (ZERO PYTHON / ZERO CUDA) ===");
+            println!("=== ARCHIPIELAGO v1.0.0 NATIVE ON-DEVICE TRAINER (ZERO PYTHON / ZERO CUDA) ===");
             println!(
                 "  Base       : {} ({:.2} MiB, {}, {backing_str}, {:.2} ms load)",
                 cart.header.abi,
