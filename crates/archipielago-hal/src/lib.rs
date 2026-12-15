@@ -544,51 +544,6 @@ unsafe fn dot_q4_0_avx2(q: *const u8, s: *const f32, x: *const f32, k: usize) ->
     hsum256_ps(total)
 }
 
-/// 2-row AVX2+FMA Q4_0 GEMV: shares x0..x3 across 2 rows (10 YMM regs, zero spilling).
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2", enable = "fma")]
-unsafe fn dot2_q4_0_avx2(
-    q0: *const u8, s0: *const f32,
-    q1: *const u8, s1: *const f32,
-    x: *const f32,
-    k: usize,
-) -> (f32, f32) {
-    use std::arch::x86_64::*;
-    let nb = k >> 5;
-    let mask_lo = _mm_set1_epi8(0x0F);
-    let bias8 = _mm_set1_epi8(8);
-    let mut t0 = _mm256_setzero_ps();
-    let mut t1 = _mm256_setzero_ps();
-    for b in 0..nb {
-        let xb = x.add(b * 32);
-        let x0 = _mm256_loadu_ps(xb);
-        let x1 = _mm256_loadu_ps(xb.add(8));
-        let x2 = _mm256_loadu_ps(xb.add(16));
-        let x3 = _mm256_loadu_ps(xb.add(24));
-
-        // Row 0
-        let pk0 = _mm_loadu_si128(q0.add(b * 16) as *const __m128i);
-        let lo0 = _mm_sub_epi8(_mm_and_si128(pk0, mask_lo), bias8);
-        let hi0 = _mm_sub_epi8(_mm_and_si128(_mm_srli_epi16(pk0, 4), mask_lo), bias8);
-        let mut a0 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(lo0)), x0);
-        a0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(lo0, 8))), x1, a0);
-        a0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(hi0)), x2, a0);
-        a0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(hi0, 8))), x3, a0);
-        t0 = _mm256_fmadd_ps(a0, _mm256_set1_ps(*s0.add(b)), t0);
-
-        // Row 1
-        let pk1 = _mm_loadu_si128(q1.add(b * 16) as *const __m128i);
-        let lo1 = _mm_sub_epi8(_mm_and_si128(pk1, mask_lo), bias8);
-        let hi1 = _mm_sub_epi8(_mm_and_si128(_mm_srli_epi16(pk1, 4), mask_lo), bias8);
-        let mut a1 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(lo1)), x0);
-        a1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(lo1, 8))), x1, a1);
-        a1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(hi1)), x2, a1);
-        a1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(hi1, 8))), x3, a1);
-        t1 = _mm256_fmadd_ps(a1, _mm256_set1_ps(*s1.add(b)), t1);
-    }
-    (hsum256_ps(t0), hsum256_ps(t1))
-}
-
 /// 1x4 AVX2+FMA Q4_0 GEMM: unpacks each weight block ONCE for 4 tokens (10 YMM regs, zero spilling).
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2", enable = "fma")]
@@ -755,36 +710,17 @@ unsafe fn compute_gemv_rows(
         QuantMode::Q4_0 => {
             let nb = k >> 5;
             let q_stride = nb * 16;
-            let mut o = r_start;
-            #[cfg(target_arch = "x86_64")]
-            if use_avx2 {
-                while o + 2 <= r_end {
-                    let (mut v0, mut v1) = dot2_q4_0_avx2(
-                        q.add(o * q_stride), s.add(o * nb),
-                        q.add((o + 1) * q_stride), s.add((o + 1) * nb),
-                        x, k,
-                    );
-                    if let Some(b) = bias {
-                        v0 += *b.add(o);
-                        v1 += *b.add(o + 1);
-                    }
-                    *y.add(o) = v0;
-                    *y.add(o + 1) = v1;
-                    o += 2;
-                }
-                while o < r_end {
-                    let mut v = dot_q4_0_avx2(q.add(o * q_stride), s.add(o * nb), x, k);
-                    if let Some(b) = bias { v += *b.add(o); }
-                    *y.add(o) = v;
-                    o += 1;
-                }
-                return;
-            }
-            while o < r_end {
+            for o in r_start..r_end {
+                #[cfg(target_arch = "x86_64")]
+                let mut v = if use_avx2 {
+                    dot_q4_0_avx2(q.add(o * q_stride), s.add(o * nb), x, k)
+                } else {
+                    dot_q4_0_scalar(q.add(o * q_stride), s.add(o * nb), x, k)
+                };
+                #[cfg(not(target_arch = "x86_64"))]
                 let mut v = dot_q4_0_scalar(q.add(o * q_stride), s.add(o * nb), x, k);
                 if let Some(b) = bias { v += *b.add(o); }
                 *y.add(o) = v;
-                o += 1;
             }
         }
     }

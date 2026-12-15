@@ -1817,19 +1817,6 @@ impl<'a> GpuResidentEngine<'a> {
             self.run_1d(self.k_gemv_4row, n_groups * 64, Some(64));
             return;
         }
-        if k > 1024 && (k & 3) == 0 {
-            self.arg_mem(self.k_gemv_128, 0, q);
-            self.arg_mem(self.k_gemv_128, 1, s);
-            self.arg_mem(self.k_gemv_128, 2, bm);
-            self.arg_i32(self.k_gemv_128, 3, hb);
-            self.arg_i32(self.k_gemv_128, 4, if add_res { 1 } else { 0 });
-            self.arg_mem(self.k_gemv_128, 5, x);
-            self.arg_mem(self.k_gemv_128, 6, y);
-            self.arg_i32(self.k_gemv_128, 7, m as c_int);
-            self.arg_i32(self.k_gemv_128, 8, k as c_int);
-            self.run_1d(self.k_gemv_128, m * 128, Some(128));
-            return;
-        }
         self.arg_mem(self.k_gemv_i8, 0, q);
         self.arg_mem(self.k_gemv_i8, 1, s);
         self.arg_mem(self.k_gemv_i8, 2, bm);
