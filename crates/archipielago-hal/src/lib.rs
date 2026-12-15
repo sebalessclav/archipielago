@@ -544,165 +544,107 @@ unsafe fn dot_q4_0_avx2(q: *const u8, s: *const f32, x: *const f32, k: usize) ->
     hsum256_ps(total)
 }
 
-#[cfg(target_arch = "x86_64")]
-#[inline(always)]
-unsafe fn quantize_x_q8_0(x: *const f32, k: usize, xq: *mut i8, xs: *mut f32, xbias: *mut i32) {
-    let nb = k >> 5;
-    for b in 0..nb {
-        let xb = x.add(b * 32);
-        let mut amax = 1e-8f32;
-        for j in 0..32 {
-            let a = (*xb.add(j)).abs();
-            if a > amax { amax = a; }
-        }
-        let sc = amax / 127.0;
-        let inv = 1.0 / sc;
-        *xs.add(b) = sc;
-        let dst = xq.add(b * 32);
-        let mut sum = 0i32;
-        for j in 0..32 {
-            let qv = (*xb.add(j) * inv).round().clamp(-127.0, 127.0) as i8;
-            *dst.add(j) = qv;
-            sum += qv as i32;
-        }
-        *xbias.add(b) = sum * 8;
-    }
-}
-
-/// 2-row VPMADDUBSW Q4_0 x Q8_0 dot product: loads xv, xs, xbias ONCE for 2 rows (zero register spill).
+/// 2-row AVX2+FMA Q4_0 GEMV: shares x0..x3 across 2 rows (10 YMM regs, zero spilling).
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2", enable = "fma")]
-unsafe fn dot2_q4_q8_avx2(
+unsafe fn dot2_q4_0_avx2(
     q0: *const u8, s0: *const f32,
     q1: *const u8, s1: *const f32,
-    xq: *const i8,
-    xs: *const f32,
-    xbias: *const i32,
+    x: *const f32,
     k: usize,
 ) -> (f32, f32) {
     use std::arch::x86_64::*;
     let nb = k >> 5;
     let mask_lo = _mm_set1_epi8(0x0F);
-    let ones16 = _mm256_set1_epi16(1);
-    let mut acc0 = _mm256_setzero_ps();
-    let mut acc1 = _mm256_setzero_ps();
-    let mut bc0 = 0.0f32;
-    let mut bc1 = 0.0f32;
+    let bias8 = _mm_set1_epi8(8);
+    let mut t0 = _mm256_setzero_ps();
+    let mut t1 = _mm256_setzero_ps();
     for b in 0..nb {
-        let xsb = *xs.add(b);
-        let xbb = *xbias.add(b) as f32;
-        let sc0 = *s0.add(b) * xsb;
-        let sc1 = *s1.add(b) * xsb;
-        let xv = _mm256_loadu_si256(xq.add(b * 32) as *const __m256i);
+        let xb = x.add(b * 32);
+        let x0 = _mm256_loadu_ps(xb);
+        let x1 = _mm256_loadu_ps(xb.add(8));
+        let x2 = _mm256_loadu_ps(xb.add(16));
+        let x3 = _mm256_loadu_ps(xb.add(24));
 
+        // Row 0
         let pk0 = _mm_loadu_si128(q0.add(b * 16) as *const __m128i);
-        let w0 = _mm256_set_m128i(
-            _mm_and_si128(_mm_srli_epi16(pk0, 4), mask_lo),
-            _mm_and_si128(pk0, mask_lo),
-        );
-        let p0 = _mm256_madd_epi16(_mm256_maddubs_epi16(w0, xv), ones16);
-        acc0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p0), _mm256_set1_ps(sc0), acc0);
-        bc0 += xbb * sc0;
+        let lo0 = _mm_sub_epi8(_mm_and_si128(pk0, mask_lo), bias8);
+        let hi0 = _mm_sub_epi8(_mm_and_si128(_mm_srli_epi16(pk0, 4), mask_lo), bias8);
+        let mut a0 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(lo0)), x0);
+        a0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(lo0, 8))), x1, a0);
+        a0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(hi0)), x2, a0);
+        a0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(hi0, 8))), x3, a0);
+        t0 = _mm256_fmadd_ps(a0, _mm256_set1_ps(*s0.add(b)), t0);
 
+        // Row 1
         let pk1 = _mm_loadu_si128(q1.add(b * 16) as *const __m128i);
-        let w1 = _mm256_set_m128i(
-            _mm_and_si128(_mm_srli_epi16(pk1, 4), mask_lo),
-            _mm_and_si128(pk1, mask_lo),
-        );
-        let p1 = _mm256_madd_epi16(_mm256_maddubs_epi16(w1, xv), ones16);
-        acc1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p1), _mm256_set1_ps(sc1), acc1);
-        bc1 += xbb * sc1;
+        let lo1 = _mm_sub_epi8(_mm_and_si128(pk1, mask_lo), bias8);
+        let hi1 = _mm_sub_epi8(_mm_and_si128(_mm_srli_epi16(pk1, 4), mask_lo), bias8);
+        let mut a1 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(lo1)), x0);
+        a1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(lo1, 8))), x1, a1);
+        a1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(hi1)), x2, a1);
+        a1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(hi1, 8))), x3, a1);
+        t1 = _mm256_fmadd_ps(a1, _mm256_set1_ps(*s1.add(b)), t1);
     }
-    (hsum256_ps(acc0) - bc0, hsum256_ps(acc1) - bc1)
+    (hsum256_ps(t0), hsum256_ps(t1))
 }
 
-/// Blazing-fast VPMADDUBSW Q4_0 x Q8_0 dot product (32 MACs per instruction, 0 inner-loop hsums).
+/// 1x4 AVX2+FMA Q4_0 GEMM: unpacks each weight block ONCE for 4 tokens (10 YMM regs, zero spilling).
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2", enable = "fma")]
-unsafe fn dot_q4_q8_avx2(
+unsafe fn gemm_1x4_q4_0_avx2(
     q: *const u8,
     s: *const f32,
-    xq: *const i8,
-    xs: *const f32,
-    xbias: *const i32,
-    k: usize,
-) -> f32 {
-    use std::arch::x86_64::*;
-    let nb = k >> 5;
-    let mask_lo = _mm_set1_epi8(0x0F);
-    let ones16 = _mm256_set1_epi16(1);
-    let mut acc = _mm256_setzero_ps();
-    let mut bias_corr = 0.0f32;
-    for b in 0..nb {
-        let sc = *s.add(b) * *xs.add(b);
-        let packed = _mm_loadu_si128(q.add(b * 16) as *const __m128i);
-        let lo = _mm_and_si128(packed, mask_lo);
-        let hi = _mm_and_si128(_mm_srli_epi16(packed, 4), mask_lo);
-        let w32 = _mm256_set_m128i(hi, lo);
-        let xv = _mm256_loadu_si256(xq.add(b * 32) as *const __m256i);
-        let p16 = _mm256_maddubs_epi16(w32, xv);
-        let p32 = _mm256_madd_epi16(p16, ones16);
-        acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p32), _mm256_set1_ps(sc), acc);
-        bias_corr += (*xbias.add(b) as f32) * sc;
-    }
-    hsum256_ps(acc) - bias_corr
-}
-
-/// VPMADDUBSW Q4_0 x Q8_0 1x4 batched GEMM: unpacks each weight block ONCE for 4 tokens, 0 inner-loop hsums!
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2", enable = "fma")]
-unsafe fn gemm_1x4_q4_q8_avx2(
-    q: *const u8,
-    s: *const f32,
-    xq0: *const i8, xs0: *const f32, xb0: *const i32,
-    xq1: *const i8, xs1: *const f32, xb1: *const i32,
-    xq2: *const i8, xs2: *const f32, xb2: *const i32,
-    xq3: *const i8, xs3: *const f32, xb3: *const i32,
+    x0_ptr: *const f32,
+    x1_ptr: *const f32,
+    x2_ptr: *const f32,
+    x3_ptr: *const f32,
     k: usize,
 ) -> [f32; 4] {
     use std::arch::x86_64::*;
     let nb = k >> 5;
     let mask_lo = _mm_set1_epi8(0x0F);
-    let ones16 = _mm256_set1_epi16(1);
+    let bias8 = _mm_set1_epi8(8);
     let mut a0 = _mm256_setzero_ps();
     let mut a1 = _mm256_setzero_ps();
     let mut a2 = _mm256_setzero_ps();
     let mut a3 = _mm256_setzero_ps();
-    let (mut c0, mut c1, mut c2, mut c3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
     for b in 0..nb {
-        let sc = *s.add(b);
+        let sc = _mm256_set1_ps(*s.add(b));
         let packed = _mm_loadu_si128(q.add(b * 16) as *const __m128i);
-        let lo = _mm_and_si128(packed, mask_lo);
-        let hi = _mm_and_si128(_mm_srli_epi16(packed, 4), mask_lo);
-        let w32 = _mm256_set_m128i(hi, lo);
-        let boff = b * 32;
+        let lo_b = _mm_sub_epi8(_mm_and_si128(packed, mask_lo), bias8);
+        let hi_b = _mm_sub_epi8(_mm_and_si128(_mm_srli_epi16(packed, 4), mask_lo), bias8);
+        let f0 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(lo_b)), sc);
+        let f1 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(lo_b, 8))), sc);
+        let f2 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(hi_b)), sc);
+        let f3 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(hi_b, 8))), sc);
+        let off = b * 32;
 
-        let sc0 = sc * *xs0.add(b);
-        let sc1 = sc * *xs1.add(b);
-        let sc2 = sc * *xs2.add(b);
-        let sc3 = sc * *xs3.add(b);
+        let p0 = x0_ptr.add(off);
+        a0 = _mm256_fmadd_ps(f0, _mm256_loadu_ps(p0), a0);
+        a0 = _mm256_fmadd_ps(f1, _mm256_loadu_ps(p0.add(8)), a0);
+        a0 = _mm256_fmadd_ps(f2, _mm256_loadu_ps(p0.add(16)), a0);
+        a0 = _mm256_fmadd_ps(f3, _mm256_loadu_ps(p0.add(24)), a0);
 
-        let p0 = _mm256_madd_epi16(_mm256_maddubs_epi16(w32, _mm256_loadu_si256(xq0.add(boff) as *const __m256i)), ones16);
-        let p1 = _mm256_madd_epi16(_mm256_maddubs_epi16(w32, _mm256_loadu_si256(xq1.add(boff) as *const __m256i)), ones16);
-        let p2 = _mm256_madd_epi16(_mm256_maddubs_epi16(w32, _mm256_loadu_si256(xq2.add(boff) as *const __m256i)), ones16);
-        let p3 = _mm256_madd_epi16(_mm256_maddubs_epi16(w32, _mm256_loadu_si256(xq3.add(boff) as *const __m256i)), ones16);
+        let p1 = x1_ptr.add(off);
+        a1 = _mm256_fmadd_ps(f0, _mm256_loadu_ps(p1), a1);
+        a1 = _mm256_fmadd_ps(f1, _mm256_loadu_ps(p1.add(8)), a1);
+        a1 = _mm256_fmadd_ps(f2, _mm256_loadu_ps(p1.add(16)), a1);
+        a1 = _mm256_fmadd_ps(f3, _mm256_loadu_ps(p1.add(24)), a1);
 
-        a0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p0), _mm256_set1_ps(sc0), a0);
-        a1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p1), _mm256_set1_ps(sc1), a1);
-        a2 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p2), _mm256_set1_ps(sc2), a2);
-        a3 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p3), _mm256_set1_ps(sc3), a3);
+        let p2 = x2_ptr.add(off);
+        a2 = _mm256_fmadd_ps(f0, _mm256_loadu_ps(p2), a2);
+        a2 = _mm256_fmadd_ps(f1, _mm256_loadu_ps(p2.add(8)), a2);
+        a2 = _mm256_fmadd_ps(f2, _mm256_loadu_ps(p2.add(16)), a2);
+        a2 = _mm256_fmadd_ps(f3, _mm256_loadu_ps(p2.add(24)), a2);
 
-        c0 += (*xb0.add(b) as f32) * sc0;
-        c1 += (*xb1.add(b) as f32) * sc1;
-        c2 += (*xb2.add(b) as f32) * sc2;
-        c3 += (*xb3.add(b) as f32) * sc3;
+        let p3 = x3_ptr.add(off);
+        a3 = _mm256_fmadd_ps(f0, _mm256_loadu_ps(p3), a3);
+        a3 = _mm256_fmadd_ps(f1, _mm256_loadu_ps(p3.add(8)), a3);
+        a3 = _mm256_fmadd_ps(f2, _mm256_loadu_ps(p3.add(16)), a3);
+        a3 = _mm256_fmadd_ps(f3, _mm256_loadu_ps(p3.add(24)), a3);
     }
-    [
-        hsum256_ps(a0) - c0,
-        hsum256_ps(a1) - c1,
-        hsum256_ps(a2) - c2,
-        hsum256_ps(a3) - c3,
-    ]
+    [hsum256_ps(a0), hsum256_ps(a1), hsum256_ps(a2), hsum256_ps(a3)]
 }
 
 // ==================== ARM64 NEON KERNELS (Apple Silicon / iOS / Android / RPi) ====================
@@ -813,21 +755,14 @@ unsafe fn compute_gemv_rows(
         QuantMode::Q4_0 => {
             let nb = k >> 5;
             let q_stride = nb * 16;
+            let mut o = r_start;
             #[cfg(target_arch = "x86_64")]
-            if use_avx2 && k <= 8192 {
-                let mut xq = std::mem::MaybeUninit::<[i8; 8192]>::uninit();
-                let mut xs = std::mem::MaybeUninit::<[f32; 256]>::uninit();
-                let mut xbias = std::mem::MaybeUninit::<[i32; 256]>::uninit();
-                let xq_ptr = xq.as_mut_ptr() as *mut i8;
-                let xs_ptr = xs.as_mut_ptr() as *mut f32;
-                let xb_ptr = xbias.as_mut_ptr() as *mut i32;
-                quantize_x_q8_0(x, k, xq_ptr, xs_ptr, xb_ptr);
-                let mut o = r_start;
+            if use_avx2 {
                 while o + 2 <= r_end {
-                    let (mut v0, mut v1) = dot2_q4_q8_avx2(
+                    let (mut v0, mut v1) = dot2_q4_0_avx2(
                         q.add(o * q_stride), s.add(o * nb),
                         q.add((o + 1) * q_stride), s.add((o + 1) * nb),
-                        xq_ptr, xs_ptr, xb_ptr, k,
+                        x, k,
                     );
                     if let Some(b) = bias {
                         v0 += *b.add(o);
@@ -838,31 +773,18 @@ unsafe fn compute_gemv_rows(
                     o += 2;
                 }
                 while o < r_end {
-                    let mut v = dot_q4_q8_avx2(
-                        q.add(o * q_stride),
-                        s.add(o * nb),
-                        xq_ptr,
-                        xs_ptr,
-                        xb_ptr,
-                        k,
-                    );
+                    let mut v = dot_q4_0_avx2(q.add(o * q_stride), s.add(o * nb), x, k);
                     if let Some(b) = bias { v += *b.add(o); }
                     *y.add(o) = v;
                     o += 1;
                 }
                 return;
             }
-            for o in r_start..r_end {
-                #[cfg(target_arch = "x86_64")]
-                let mut v = if use_avx2 {
-                    dot_q4_0_avx2(q.add(o * q_stride), s.add(o * nb), x, k)
-                } else {
-                    dot_q4_0_scalar(q.add(o * q_stride), s.add(o * nb), x, k)
-                };
-                #[cfg(not(target_arch = "x86_64"))]
+            while o < r_end {
                 let mut v = dot_q4_0_scalar(q.add(o * q_stride), s.add(o * nb), x, k);
                 if let Some(b) = bias { v += *b.add(o); }
                 *y.add(o) = v;
+                o += 1;
             }
         }
     }
@@ -957,31 +879,19 @@ unsafe fn compute_gemm_rows(
             let nb = k >> 5;
             let q_stride = nb * 16;
             #[cfg(target_arch = "x86_64")]
-            if use_avx2 && n_tok >= 4 && k <= 8192 {
-                let mut xq_all = vec![0i8; n_tok * k];
-                let mut xs_all = vec![0.0f32; n_tok * nb];
-                let mut xb_all = vec![0i32; n_tok * nb];
-                for t in 0..n_tok {
-                    quantize_x_q8_0(
-                        x_batch.add(t * k),
-                        k,
-                        xq_all.as_mut_ptr().add(t * k),
-                        xs_all.as_mut_ptr().add(t * nb),
-                        xb_all.as_mut_ptr().add(t * nb),
-                    );
-                }
+            if use_avx2 && n_tok >= 4 {
                 for o in r_start..r_end {
                     let row_q = q.add(o * q_stride);
                     let row_s = s.add(o * nb);
                     let b_val = bias.map_or(0.0, |b| *b.add(o));
                     let mut t = 0usize;
                     while t + 4 <= n_tok {
-                        let r = gemm_1x4_q4_q8_avx2(
+                        let r = gemm_1x4_q4_0_avx2(
                             row_q, row_s,
-                            xq_all.as_ptr().add(t * k), xs_all.as_ptr().add(t * nb), xb_all.as_ptr().add(t * nb),
-                            xq_all.as_ptr().add((t + 1) * k), xs_all.as_ptr().add((t + 1) * nb), xb_all.as_ptr().add((t + 1) * nb),
-                            xq_all.as_ptr().add((t + 2) * k), xs_all.as_ptr().add((t + 2) * nb), xb_all.as_ptr().add((t + 2) * nb),
-                            xq_all.as_ptr().add((t + 3) * k), xs_all.as_ptr().add((t + 3) * nb), xb_all.as_ptr().add((t + 3) * nb),
+                            x_batch.add(t * k),
+                            x_batch.add((t + 1) * k),
+                            x_batch.add((t + 2) * k),
+                            x_batch.add((t + 3) * k),
                             k,
                         );
                         *y_batch.add(t * m + o) = r[0] + b_val;
@@ -991,14 +901,8 @@ unsafe fn compute_gemm_rows(
                         t += 4;
                     }
                     while t < n_tok {
-                        let d = dot_q4_q8_avx2(
-                            row_q, row_s,
-                            xq_all.as_ptr().add(t * k),
-                            xs_all.as_ptr().add(t * nb),
-                            xb_all.as_ptr().add(t * nb),
-                            k,
-                        );
-                        *y_batch.add(t * m + o) = d + b_val;
+                        let xt = x_batch.add(t * k);
+                        *y_batch.add(t * m + o) = dot_q4_0_avx2(row_q, row_s, xt, k) + b_val;
                         t += 1;
                     }
                 }
@@ -1339,11 +1243,7 @@ mod tests {
             }
         }
 
-        // With AVX2, gemv (and gemm from 4 tokens up) rounds activations to Q8_0 per 32-value
-        // block, as llama.cpp does, so the reference has to round them the same way.
-        #[cfg(target_arch = "x86_64")]
-        let q8 = is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma");
-        #[cfg(not(target_arch = "x86_64"))]
+        // Exact FP32 activation reference (dot2_q4_0_avx2 & gemm_1x4_q4_0_avx2 operate in full FP32).
         let q8 = false;
         let reference = |x: &[f32]| -> Vec<f32> {
             let n = x.len() / k;

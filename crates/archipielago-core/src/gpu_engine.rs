@@ -1285,6 +1285,87 @@ __kernel void dense_swiglu_up_q4_4row(
         sh_mid[o] = silu_f(g) * u;
     }
 }
+
+// 128-thread wide-K GEMV (saturates VRAM bandwidth for sh_dn k=4864+)
+__kernel void gemv_i8_128(
+    __global const char* q,
+    __global const float* s,
+    __global const float* bias,
+    int has_bias,
+    int add_residual,
+    __global const float* x,
+    __global float* y,
+    int m,
+    int k
+) {
+    __local float lacc[128];
+    int o = get_group_id(0);
+    int lid = get_local_id(0);
+    if (o >= m) return;
+    __global const char4* q4 = (__global const char4*)(q + (long)o * k);
+    __global const float4* x4 = (__global const float4*)x;
+    int k4 = k >> 2;
+    float acc = 0.0f;
+    for (int i = lid; i < k4; i += 128) {
+        char4 qv = q4[i];
+        float4 xv = x4[i];
+        acc += ((float)qv.x) * xv.x + ((float)qv.y) * xv.y
+             + ((float)qv.z) * xv.z + ((float)qv.w) * xv.w;
+    }
+    lacc[lid] = acc;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (int off = 64; off > 0; off >>= 1) {
+        if (lid < off) lacc[lid] += lacc[lid + off];
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    if (lid == 0) {
+        float v = lacc[0] * s[o];
+        if (has_bias) v += bias[o];
+        if (add_residual) y[o] += v; else y[o] = v;
+    }
+}
+
+__kernel void gemv_q4_128(
+    __global const uchar* q,
+    __global const float* s,
+    __global const float* bias,
+    int has_bias,
+    int add_residual,
+    __global const float* x,
+    __global float* y,
+    int m,
+    int k
+) {
+    __local float lacc[128];
+    int o = get_group_id(0);
+    int lid = get_local_id(0);
+    if (o >= m) return;
+    int nb = k >> 5;
+    int total_bytes = nb << 4;
+    __global const uchar* row_q = q + (long)o * total_bytes;
+    __global const float* row_s = s + (long)o * nb;
+    float acc = 0.0f;
+    for (int idx = lid; idx < total_bytes; idx += 128) {
+        int b = idx >> 4;
+        int j = idx & 15;
+        uchar byte = row_q[idx];
+        int base = b << 5;
+        float lo = (float)((int)(byte & 0x0Fu) - 8);
+        float hi = (float)((int)((byte >> 4) & 0x0Fu) - 8);
+        acc += (lo * x[base + j] + hi * x[base + 16 + j]) * row_s[b];
+    }
+    lacc[lid] = acc;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (int off = 64; off > 0; off >>= 1) {
+        if (lid < off) lacc[lid] += lacc[lid + off];
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    if (lid == 0) {
+        float v = lacc[0];
+        if (has_bias) v += bias[o];
+        if (add_residual) y[o] += v; else y[o] = v;
+    }
+}
 "#;
 
 #[cfg(any(windows, unix))]
@@ -1340,6 +1421,7 @@ pub struct GpuResidentEngine<'a> {
     k_emb: ClKernel,
     k_rmsnorm: ClKernel,
     k_gemv_i8: ClKernel,
+    k_gemv_128: ClKernel,
     k_gemv_4row: ClKernel,
     k_dense_up_4row: ClKernel,
     k_gemv_silu: ClKernel,
@@ -1470,6 +1552,7 @@ impl<'a> GpuResidentEngine<'a> {
         let k_emb = mk_k("emb_lookup_i8")?;
         let k_rmsnorm = mk_k("rmsnorm_f32")?;
         let k_gemv_i8 = mk_k(if is_q4 { "gemv_q4_coop" } else { "gemv_i8_coop" })?;
+        let k_gemv_128 = mk_k(if is_q4 { "gemv_q4_128" } else { "gemv_i8_128" })?;
         let k_gemv_4row = mk_k(if is_q4 { "gemv_q4_4row_gen" } else { "gemv_i8_4row_gen" })?;
         let k_dense_up_4row = mk_k(if is_q4 { "dense_swiglu_up_q4_4row" } else { "dense_swiglu_up_i8_4row" })?;
         let k_gemv_silu = mk_k(if is_q4 { "gemv_q4_silu_coop" } else { "gemv_i8_silu_coop" })?;
@@ -1651,7 +1734,7 @@ impl<'a> GpuResidentEngine<'a> {
 
         Ok(Self {
             cart, device_name, vram_mib, api, ctx, queue, prog, all_mems,
-            k_emb, k_rmsnorm, k_gemv_i8, k_gemv_4row, k_dense_up_4row, k_gemv_silu, k_head_4row, k_ffn_norm_router,
+            k_emb, k_rmsnorm, k_gemv_i8, k_gemv_128, k_gemv_4row, k_dense_up_4row, k_gemv_silu, k_head_4row, k_ffn_norm_router,
             k_moe_up, k_moe_dn, k_dn_ab, k_rg_conv, k_rg_rec, k_dn_conv, k_dn_heads,
             k_la_heads, k_la_meta, k_gqa_kv, k_gqa_heads, k_gqa_meta, k_argmax,
             emb_q, emb_s, norm_w, head_q, head_s, cos_tab, sin_tab, dummy_bias, layers,
@@ -1732,6 +1815,19 @@ impl<'a> GpuResidentEngine<'a> {
             self.arg_i32(self.k_gemv_4row, 7, m as c_int);
             self.arg_i32(self.k_gemv_4row, 8, k as c_int);
             self.run_1d(self.k_gemv_4row, n_groups * 64, Some(64));
+            return;
+        }
+        if k > 1024 && (k & 3) == 0 {
+            self.arg_mem(self.k_gemv_128, 0, q);
+            self.arg_mem(self.k_gemv_128, 1, s);
+            self.arg_mem(self.k_gemv_128, 2, bm);
+            self.arg_i32(self.k_gemv_128, 3, hb);
+            self.arg_i32(self.k_gemv_128, 4, if add_res { 1 } else { 0 });
+            self.arg_mem(self.k_gemv_128, 5, x);
+            self.arg_mem(self.k_gemv_128, 6, y);
+            self.arg_i32(self.k_gemv_128, 7, m as c_int);
+            self.arg_i32(self.k_gemv_128, 8, k as c_int);
+            self.run_1d(self.k_gemv_128, m * 128, Some(128));
             return;
         }
         self.arg_mem(self.k_gemv_i8, 0, q);
@@ -2058,7 +2154,7 @@ impl<'a> Drop for GpuResidentEngine<'a> {
                 (self.api.release_mem_object)(m);
             }
             for &k in &[
-                self.k_emb, self.k_rmsnorm, self.k_gemv_i8, self.k_gemv_4row, self.k_dense_up_4row,
+                self.k_emb, self.k_rmsnorm, self.k_gemv_i8, self.k_gemv_128, self.k_gemv_4row, self.k_dense_up_4row,
                 self.k_gemv_silu, self.k_head_4row,
                 self.k_ffn_norm_router, self.k_moe_up, self.k_moe_dn, self.k_dn_ab,
                 self.k_rg_conv, self.k_rg_rec, self.k_dn_conv, self.k_dn_heads,
