@@ -108,57 +108,100 @@ impl BpeTokenizer {
         self.specials.get(token).copied()
     }
 
-    /// Pre-tokenizes matching Digits(individual_digits=true) + GPT-2 ByteLevel word/space chunks.
+    /// Pre-tokenizer equivalent to the Qwen2 / Qwen2.5 split pattern:
+    ///
+    /// `(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+`
+    ///
+    /// Hand-written (no regex dependency). `\p{L}` is approximated by `char::is_alphabetic`,
+    /// `\p{N}` by `char::is_numeric` and `\s` by `char::is_whitespace`.
+    /// The reference tokenizer also applies Unicode NFC normalization first; this one expects NFC input.
     fn pretokenize<'a>(&self, text: &'a str) -> Vec<&'a str> {
+        let cs: Vec<(usize, char)> = text.char_indices().collect();
+        let n = cs.len();
+        let byte_at = |k: usize| if k < n { cs[k].0 } else { text.len() };
+        let is_l = |c: char| c.is_alphabetic();
+        let is_n = |c: char| c.is_numeric();
+        let is_nl = |c: char| c == '\r' || c == '\n';
+
         let mut out = Vec::new();
-        let bytes = text.as_bytes();
-        let n = bytes.len();
         let mut i = 0usize;
         while i < n {
-            let b = bytes[i];
-            // Individual digits
-            if b.is_ascii_digit() {
-                out.push(&text[i..i + 1]);
-                i += 1;
-                continue;
-            }
-            // Newlines / whitespace runs (attach single leading space to following word/punct if non-ws)
-            if b == b'\n' || b == b'\r' {
-                let start = i;
-                while i < n && (bytes[i] == b'\n' || bytes[i] == b'\r') {
-                    i += 1;
+            let c = cs[i].1;
+            let end;
+
+            // 1. English contractions, case-insensitive: 's 't 're 've 'm 'll 'd
+            let contraction = if c == '\'' && i + 1 < n {
+                let c1 = cs[i + 1].1.to_ascii_lowercase();
+                let c2 = if i + 2 < n { cs[i + 2].1.to_ascii_lowercase() } else { '\0' };
+                match (c1, c2) {
+                    ('r', 'e') | ('v', 'e') | ('l', 'l') => Some(i + 3),
+                    ('s', _) | ('t', _) | ('m', _) | ('d', _) => Some(i + 2),
+                    _ => None,
                 }
-                out.push(&text[start..i]);
-                continue;
-            }
-            if b == b' ' {
-                let start = i;
-                if i + 1 < n && bytes[i + 1].is_ascii_alphabetic() {
-                    i += 1;
-                    while i < n && (bytes[i].is_ascii_alphabetic() || bytes[i] == b'_') {
-                        i += 1;
+            } else {
+                None
+            };
+
+            if let Some(e) = contraction {
+                end = e;
+            } else if is_l(c) || (!is_nl(c) && !is_n(c) && i + 1 < n && is_l(cs[i + 1].1)) {
+                // 2. One optional non-letter/digit/newline prefix, then a run of letters
+                let mut j = if is_l(c) { i } else { i + 1 };
+                while j < n && is_l(cs[j].1) {
+                    j += 1;
+                }
+                end = j;
+            } else if is_n(c) {
+                // 3. Digits are split one by one
+                end = i + 1;
+            } else if (!c.is_whitespace() && !is_l(c) && !is_n(c))
+                || (c == ' ' && i + 1 < n && {
+                    let d = cs[i + 1].1;
+                    !d.is_whitespace() && !is_l(d) && !is_n(d)
+                })
+            {
+                // 4. Optional space, a run of punctuation/symbols, then trailing newlines
+                let mut j = if c == ' ' { i + 1 } else { i };
+                while j < n {
+                    let d = cs[j].1;
+                    if d.is_whitespace() || is_l(d) || is_n(d) {
+                        break;
                     }
-                    out.push(&text[start..i]);
-                    continue;
+                    j += 1;
                 }
-                while i < n && bytes[i] == b' ' {
-                    i += 1;
+                while j < n && is_nl(cs[j].1) {
+                    j += 1;
                 }
-                out.push(&text[start..i]);
-                continue;
+                end = j;
+            } else {
+                // Here `c` is whitespace.
+                let mut run = i;
+                while run < n && cs[run].1.is_whitespace() {
+                    run += 1;
+                }
+                // 5. Whitespace ending in at least one newline
+                let mut last_nl = None;
+                for k in i..run {
+                    if is_nl(cs[k].1) {
+                        last_nl = Some(k);
+                    }
+                }
+                if let Some(k) = last_nl {
+                    end = k + 1;
+                } else if run == n {
+                    // 6. Trailing whitespace at the end of the text
+                    end = run;
+                } else if run - i >= 2 {
+                    // 6. Whitespace not followed by non-space: leave the last one to the next word
+                    end = run - 1;
+                } else {
+                    // 7. A single whitespace before a non-space character
+                    end = run;
+                }
             }
-            if b.is_ascii_alphabetic() || b == b'_' {
-                let start = i;
-                while i < n && (bytes[i].is_ascii_alphabetic() || bytes[i] == b'_') {
-                    i += 1;
-                }
-                out.push(&text[start..i]);
-                continue;
-            }
-            // UTF-8 multi-byte or punctuation
-            let ch_len = text[i..].chars().next().map_or(1, |c| c.len_utf8());
-            out.push(&text[i..i + ch_len]);
-            i += ch_len;
+
+            out.push(&text[byte_at(i)..byte_at(end)]);
+            i = end;
         }
         out
     }
@@ -289,6 +332,62 @@ mod tests {
         // Special tokens are omitted on decode
         let with_spec = vec![BOS_ID, 16, EOS_ID];
         assert_eq!(tok.decode(&with_spec), "def");
+    }
+
+    fn synthetic() -> BpeTokenizer {
+        BpeTokenizer::from_tok1_bytes(&build_synthetic_tok1()).unwrap()
+    }
+
+    #[test]
+    fn pretokenize_matches_qwen2_pattern() {
+        let t = synthetic();
+        let cases: &[(&str, &[&str])] = &[
+            ("Hello, world!", &["Hello", ",", " world", "!"]),
+            ("I'm sure you'll say it's fine", &["I", "'m", " sure", " you", "'ll", " say", " it", "'s", " fine"]),
+            ("DON'T", &["DON", "'T"]),
+            ("¿Cómo estás?", &["¿Cómo", " estás", "?"]),
+            ("El niño comió", &["El", " niño", " comió"]),
+            ("x = 12.5", &["x", " =", " ", "1", "2", ".", "5"]),
+            ("a  b", &["a", " ", " b"]),
+            ("a\n\nb", &["a", "\n\n", "b"]),
+            ("a \n b", &["a", " \n", " b"]),
+            ("end  ", &["end", "  "]),
+            ("foo(x)\n", &["foo", "(x", ")\n"]),
+            ("日本語 test", &["日本語", " test"]),
+            ("a_b", &["a", "_b"]),
+            ("...!!!", &["...!!!"]),
+            ("tab\tsep", &["tab", "\tsep"]),
+        ];
+        for (text, want) in cases {
+            assert_eq!(&t.pretokenize(text), want, "pretokenize({text:?})");
+        }
+    }
+
+    /// Token-for-token parity against the reference HuggingFace tokenizer.
+    /// Ignored by default; run with ARCH_TOK1=<qwen.tok1> ARCH_CASES=<cases.txt> (lines: hex(utf8 text)\tids).
+    #[test]
+    #[ignore]
+    fn parity_with_reference_tokenizer() {
+        let (Ok(tok1), Ok(cases)) = (std::env::var("ARCH_TOK1"), std::env::var("ARCH_CASES")) else { return };
+        let tok = BpeTokenizer::from_tok1_bytes(&std::fs::read(tok1).unwrap()).unwrap();
+        let (mut ok, mut bad) = (0usize, 0usize);
+        for line in std::fs::read_to_string(cases).unwrap().lines() {
+            let (hex, ids) = line.split_once('\t').unwrap();
+            let bytes: Vec<u8> = (0..hex.len() / 2).map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap()).collect();
+            let text = String::from_utf8(bytes).unwrap();
+            let want: Vec<usize> = ids.split(',').filter(|s| !s.is_empty()).map(|s| s.parse().unwrap()).collect();
+            let got = tok.encode(&text);
+            if got == want {
+                ok += 1;
+            } else {
+                bad += 1;
+                if bad <= 5 {
+                    eprintln!("MISMATCH {:?}\n  want {:?}\n  got  {:?}", text.chars().take(60).collect::<String>(), &want[..want.len().min(30)], &got[..got.len().min(30)]);
+                }
+            }
+        }
+        eprintln!("parity: {ok} ok, {bad} mismatched");
+        assert_eq!(bad, 0);
     }
 
     #[test]
