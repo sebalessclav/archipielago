@@ -307,11 +307,11 @@ pub enum LayerState {
 }
 
 #[derive(Clone)]
-pub struct LraState {
+pub struct EngineState {
     pub layers: Vec<LayerState>,
 }
 
-impl LraState {
+impl EngineState {
     pub fn new(cfg: &ModelConfig) -> Self {
         let mut layers = Vec::with_capacity(cfg.n_layers);
         let inner = cfg.delta_heads * cfg.delta_head_dim;
@@ -539,7 +539,7 @@ fn volatile_zero(buf: &mut [f32]) {
     std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
 }
 
-impl Drop for LraState {
+impl Drop for EngineState {
     fn drop(&mut self) {
         for st in &mut self.layers {
             match st {
@@ -871,7 +871,7 @@ impl<'a, B: ComputeBackend> ArchipielagoEngine<'a, B> {
     pub fn step_token(
         &self,
         tok_id: usize,
-        state: &mut LraState,
+        state: &mut EngineState,
         sc: &mut Scratch,
         compute_logits: bool,
     ) -> Result<(), String> {
@@ -1426,7 +1426,7 @@ impl<'a, B: ComputeBackend> ArchipielagoEngine<'a, B> {
     pub fn prefill_tokens(
         &self,
         tok_ids: &[usize],
-        state: &mut LraState,
+        state: &mut EngineState,
         sc: &mut Scratch,
         compute_last_logits: bool,
     ) -> Result<(), String> {
@@ -2188,7 +2188,7 @@ impl<'a, B: ComputeBackend> ArchipielagoEngine<'a, B> {
     pub fn generate_stream<F>(
         &self,
         prompt_ids: &[usize],
-        state: &mut LraState,
+        state: &mut EngineState,
         sc: &mut Scratch,
         max_new: usize,
         eos_id: usize,
@@ -2278,9 +2278,9 @@ mod tests {
     }
 
     #[test]
-    fn test_lra_state_constant_size_and_scratch() {
+    fn test_state_constant_size_and_scratch() {
         let cfg = sample_config();
-        let st = LraState::new(&cfg);
+        let st = EngineState::new(&cfg);
         let expected_bytes = (64 + 64 * 3 + 2 * 16 * 16 + 32 * 3 + 2 * 2 * 16 * 32) * 4;
         assert_eq!(st.state_bytes(), expected_bytes);
 
@@ -2313,7 +2313,7 @@ mod tests {
     #[test]
     fn test_state_clone_and_reset() {
         let cfg = sample_config();
-        let mut st = LraState::new(&cfg);
+        let mut st = EngineState::new(&cfg);
         if let LayerState::RgLru { h, .. } = &mut st.layers[0] {
             h[0] = 3.14;
         }

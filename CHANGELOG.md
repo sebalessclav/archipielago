@@ -41,7 +41,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 ### Added
 - **Zero-copy OS `mmap`** cartridge loader (`CreateFileMappingW`/`MapViewOfFile` on Windows, `mmap` on Unix) achieving **0.24–0.79 ms** cold load and **64.4 MiB** peak process RAM on CPU.
 - `AVX2+FMA` `2×4` INT8 GEMM microkernel, software prefetching, SIMD RMSNorm, AXPY, and vectorized recurrent state update.
-- Real-time token streaming (`generate_stream`), deterministic sampling (`temperature`, `top_k`, `top_p`, `rep_penalty`), `LraState::clone`/`reset`, and C-ABI `arch_complete_stream`.
+- Real-time token streaming (`generate_stream`), deterministic sampling (`temperature`, `top_k`, `top_p`, `rep_penalty`), `EngineState::clone`/`reset`, and C-ABI `arch_complete_stream`.
 
 ## [0.3.0] - 2026-12-13
 

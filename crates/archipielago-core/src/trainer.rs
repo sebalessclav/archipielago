@@ -1,5 +1,5 @@
 use crate::{
-    sigmoid, silu, softplus, ArchipielagoEngine, LayerState, LraState, MixerWeights, Scratch,
+    sigmoid, silu, softplus, ArchipielagoEngine, LayerState, EngineState, MixerWeights, Scratch,
 };
 use archipielago_format::{dequant_matrix, f32_to_le_bytes, quantize_matrix};
 use archipielago_hal::{ComputeBackend, QuantMode};
@@ -707,7 +707,7 @@ impl<'a, B: ComputeBackend> NativeTrainer<'a, B> {
         let h_ex = mcfg.h_expert;
         let inner = mcfg.delta_heads * mcfg.delta_head_dim;
 
-        let mut state = LraState::new(mcfg);
+        let mut state = EngineState::new(mcfg);
         let mut sc = Scratch::new(mcfg);
 
         let mut logits_all = Vec::with_capacity(t_len);

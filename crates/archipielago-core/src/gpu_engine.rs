@@ -1827,7 +1827,7 @@ struct GpuLayer {
     w_up_q: ClMem, w_up_s: ClMem, w_dn_q: ClMem, w_dn_s: ClMem,
 }
 
-/// 100% Full-GPU Resident Fused OpenCL LRA Engine (~55 fused kernels/token, 0 PCIe sync between layers).
+/// 100% Full-GPU Resident Fused OpenCL Engine (~55 fused kernels/token, 0 PCIe sync between layers).
 #[cfg(any(windows, unix))]
 pub struct GpuResidentEngine<'a> {
     pub cart: &'a DwcCartridge,

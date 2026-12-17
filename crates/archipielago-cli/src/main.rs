@@ -2,7 +2,7 @@ mod chat;
 mod server;
 
 use archipielago_core::{
-    ArchipielagoEngine, GpuResidentEngine, LraState, NativeTrainer, SamplerConfig, Scratch,
+    ArchipielagoEngine, GpuResidentEngine, EngineState, NativeTrainer, SamplerConfig, Scratch,
     TrainConfig,
 };
 use archipielago_format::DwcCartridge;
@@ -43,7 +43,7 @@ fn generate_ids<B: ComputeBackend>(
     scfg: SamplerConfig,
 ) -> Result<(Vec<usize>, f64, f64), String> {
     let cfg = &engine.cart.header.config;
-    let mut st = LraState::new(cfg);
+    let mut st = EngineState::new(cfg);
     let mut sc = Scratch::new(cfg);
     let (out_ids, stats) =
         engine.generate_stream(prompt_ids, &mut st, &mut sc, max_new, eos_id, scfg, |_| true)?;
@@ -180,7 +180,7 @@ fn main() {
             std::process::exit(1);
         });
         let gpu_init_ms = t_gpu.elapsed().as_secs_f64() * 1000.0;
-        let state_mib = LraState::new(&cart.header.config).state_bytes() as f64 / (1024.0 * 1024.0);
+        let state_mib = EngineState::new(&cart.header.config).state_bytes() as f64 / (1024.0 * 1024.0);
 
         match cmd {
             "bench" => {
@@ -318,7 +318,7 @@ fn main() {
 
     match cmd {
         "info" => {
-            let state = LraState::new(cfg);
+            let state = EngineState::new(cfg);
             let t_tok = Instant::now();
             let has_tok = cart
                 .tokenizer_bytes()
@@ -352,7 +352,7 @@ fn main() {
             println!("  Cold Load  : {:.2} ms", open_ms);
         }
         "bench" => {
-            let mut state = LraState::new(cfg);
+            let mut state = EngineState::new(cfg);
             let mut scratch = Scratch::new(cfg);
             for k in 0..10 {
                 engine.step_token(42 + k, &mut state, &mut scratch, true).unwrap();
@@ -378,7 +378,7 @@ fn main() {
             // Batched GEMM Prefill benchmark (T=128, warmed mmap/VRAM cache)
             let prefill_len = 128usize;
             let prefill_ids: Vec<usize> = (0..prefill_len).map(|k| 42 + (k % 20)).collect();
-            let mut st_pre = LraState::new(cfg);
+            let mut st_pre = EngineState::new(cfg);
             engine
                 .prefill_tokens(&prefill_ids[..32], &mut st_pre, &mut scratch, false)
                 .unwrap();
@@ -422,7 +422,7 @@ fn main() {
                 .unwrap_or(EOS_ID);
             let mut pids = if is_gqa { Vec::new() } else { vec![BOS_ID] };
             pids.extend(tok.encode(&prompt_arg));
-            let mut st = LraState::new(cfg);
+            let mut st = EngineState::new(cfg);
             let mut sc = Scratch::new(cfg);
             print!("{prompt_arg}");
             let mut stdout = io::stdout();
@@ -484,7 +484,7 @@ fn main() {
             println!("  Commands: type a code prompt (use \\n for newlines), :quit to exit.");
             let stdin = io::stdin();
             let mut stdout = io::stdout();
-            let mut st = LraState::new(cfg);
+            let mut st = EngineState::new(cfg);
             let mut sc = Scratch::new(cfg);
             loop {
                 print!("\narchipielago> ");

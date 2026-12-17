@@ -1,4 +1,4 @@
-use archipielago_core::{ArchipielagoEngine, GpuResidentEngine, LraState, SamplerConfig, Scratch};
+use archipielago_core::{ArchipielagoEngine, GpuResidentEngine, EngineState, SamplerConfig, Scratch};
 use archipielago_hal::ComputeBackend;
 use archipielago_tok::BpeTokenizer;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -64,7 +64,7 @@ pub fn run_server<B: ComputeBackend>(
     let model_id = engine.cart.header.abi.clone();
     let backend_name = engine.backend.name();
     let is_mmap = engine.cart.is_mmap();
-    let mut st = LraState::new(cfg);
+    let mut st = EngineState::new(cfg);
     let mut sc = Scratch::new(cfg);
     let limit = chat::context_limit(cfg.layer_types.contains(&3), &cfg.local_windows, usize::MAX);
 
@@ -251,7 +251,7 @@ pub fn run_server_gpu(
     let backend_name = format!("Full-GPU OpenCL ({})", gpu.device_name);
     let is_mmap = gpu.cart.is_mmap();
     let cfg = &gpu.cart.header.config;
-    let state_bytes = LraState::new(cfg).state_bytes();
+    let state_bytes = EngineState::new(cfg).state_bytes();
     let limit = chat::context_limit(cfg.layer_types.contains(&3), &cfg.local_windows, 2048);
 
     println!("=== ARCHIPIELAGO v0.9 OPENAI-COMPATIBLE API SERVER (FULL-GPU) ===");

@@ -1,4 +1,4 @@
-use archipielago_core::{ArchipielagoEngine, LraState, SamplerConfig, Scratch};
+use archipielago_core::{ArchipielagoEngine, EngineState, SamplerConfig, Scratch};
 use archipielago_format::DwcCartridge;
 use archipielago_hal::{ComputeBackend, CpuSimdBackend};
 use archipielago_tok::{BpeTokenizer, BOS_ID, EOS_ID};
@@ -22,7 +22,7 @@ fn run_generate(
     // Reuses h.backend persistent SpinPool with zero thread spawn overhead!
     let engine = ArchipielagoEngine::new(&h.cart, &h.backend)?;
     let cfg = &h.cart.header.config;
-    let mut state = LraState::new(cfg);
+    let mut state = EngineState::new(cfg);
     let mut sc = Scratch::new(cfg);
     let (out_ids, _) = engine.generate_stream(
         prompt_ids,
@@ -147,7 +147,7 @@ pub extern "C" fn arch_complete_stream(
         Err(_) => return -3,
     };
     let cfg = &h.cart.header.config;
-    let mut state = LraState::new(cfg);
+    let mut state = EngineState::new(cfg);
     let mut sc = Scratch::new(cfg);
     let mut ids = vec![BOS_ID];
     ids.extend(h.tok.encode(p_str));

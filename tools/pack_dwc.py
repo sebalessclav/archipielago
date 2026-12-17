@@ -1,4 +1,4 @@
-"""Pack an LRA (.pt) checkpoint + tokenizer into a zero-copy DWC1 binary cartridge for ARCHIPIELAGO."""
+"""Pack a (.pt) checkpoint + tokenizer into a zero-copy DWC1 binary cartridge for ARCHIPIELAGO."""
 import argparse
 import json
 import struct
@@ -179,7 +179,7 @@ def pack_cartridge(ckpt_path: Path, tok_path: Path, out_path: Path, quant_mode: 
     blobs.extend(tok_bytes)
 
     # Write DWC1 v2 pure-binary header (zero JSON/serde dependency in Rust!)
-    abi_b = str(ck.get("abi", "archipielago.lra.60m")).encode("utf-8")
+    abi_b = str(ck.get("abi", "archipielago.native.60m")).encode("utf-8")
     qmode_id = 0 if quant_mode == "int8" else 1
     pos_id = 0 if str(cfg.get("pos_mode", "nope")) == "rel_rope" else 1
     ltype_map = {"rglru": 0, "deltanet": 1, "localattn": 2}
