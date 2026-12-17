@@ -196,14 +196,14 @@ fn main() {
                 let tps = (tokens as f64) / dt;
                 let ms_tok = (dt * 1000.0) / (tokens as f64);
 
-                // Prefill T=128 (async queued in VRAM, 1 sync at end)
-                gpu.reset_state();
+                // Batched GPU Prefill T=128 (32x32 tiled GEMM + 2D GQA, warmed up)
                 let prefill_len = 128usize;
+                let prefill_ids: Vec<usize> = (0..prefill_len).map(|k| 42 + (k % 20)).collect();
+                gpu.reset_state();
+                let _ = gpu.prefill_tokens_argmax(&prefill_ids[..32], false);
+                gpu.reset_state();
                 let t_pre = Instant::now();
-                for k in 0..prefill_len {
-                    let is_last = k + 1 == prefill_len;
-                    let _ = gpu.step_token_argmax(42 + (k % 20), is_last);
-                }
+                let _ = gpu.prefill_tokens_argmax(&prefill_ids, true);
                 let dt_pre = t_pre.elapsed().as_secs_f64();
                 let pre_tps = (prefill_len as f64) / dt_pre;
 
@@ -234,10 +234,7 @@ fn main() {
                 let mut stdout = io::stdout();
                 let _ = stdout.flush();
                 let t_pre = Instant::now();
-                let mut cur = 0usize;
-                for (idx, &tid) in pids.iter().enumerate() {
-                    cur = gpu.step_token_argmax(tid, idx + 1 == pids.len());
-                }
+                let mut cur = gpu.prefill_tokens_argmax(&pids, true);
                 let pre_ms = t_pre.elapsed().as_secs_f64() * 1000.0;
                 let t_dec = Instant::now();
                 let mut out_ids = Vec::with_capacity(max_new);
@@ -273,10 +270,7 @@ fn main() {
                 pids.extend(tok.encode(&suffix_arg));
                 pids.push(fim_mid);
                 let t_pre = Instant::now();
-                let mut cur = 0usize;
-                for (idx, &tid) in pids.iter().enumerate() {
-                    cur = gpu.step_token_argmax(tid, idx + 1 == pids.len());
-                }
+                let mut cur = gpu.prefill_tokens_argmax(&pids, true);
                 let pre_ms = t_pre.elapsed().as_secs_f64() * 1000.0;
                 let t_dec = Instant::now();
                 let mut out_ids = Vec::with_capacity(max_new);

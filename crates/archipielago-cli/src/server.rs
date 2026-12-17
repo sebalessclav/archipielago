@@ -340,10 +340,7 @@ pub fn run_server_gpu(
                 };
                 gpu.reset_state();
 
-                let mut cur = 0usize;
-                for (idx, &tid) in prompt.ids.iter().enumerate() {
-                    cur = gpu.step_token_argmax(tid, idx + 1 == prompt.ids.len());
-                }
+                let mut cur = gpu.prefill_tokens_argmax(&prompt.ids, true);
 
                 if want_stream {
                     let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n";

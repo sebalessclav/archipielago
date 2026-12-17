@@ -28,6 +28,259 @@ fn softplus(x: f32) -> f32 {
     }
 }
 
+#[inline(always)]
+fn f32_to_f16(val: f32) -> u16 {
+    let bits = val.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xFF) as i32 - 127 + 15;
+    let mant = bits & 0x007F_FFFF;
+    if exp <= 0 {
+        sign
+    } else if exp >= 31 {
+        sign | 0x7BFF
+    } else {
+        sign | ((exp as u16) << 10) | ((mant >> 13) as u16)
+    }
+}
+
+#[inline(always)]
+fn f16_to_f32(h: u16) -> f32 {
+    let sign = ((h & 0x8000) as u32) << 16;
+    let exp = ((h >> 10) & 0x1F) as u32;
+    let mant = (h & 0x03FF) as u32;
+    if exp == 0 {
+        f32::from_bits(sign)
+    } else if exp == 31 {
+        f32::from_bits(sign | 0x7F80_0000 | (mant << 13))
+    } else {
+        f32::from_bits(sign | ((exp + 112) << 23) | (mant << 13))
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma", enable = "f16c")]
+unsafe fn dot_f32_f16_avx2(q: *const f32, k: *const u16, n: usize) -> f32 {
+    use std::arch::x86_64::*;
+    let mut a0 = _mm256_setzero_ps();
+    let mut a1 = _mm256_setzero_ps();
+    let mut a2 = _mm256_setzero_ps();
+    let mut a3 = _mm256_setzero_ps();
+    let mut i = 0usize;
+    while i + 32 <= n {
+        a0 = _mm256_fmadd_ps(_mm256_loadu_ps(q.add(i)), _mm256_cvtph_ps(_mm_loadu_si128(k.add(i) as *const __m128i)), a0);
+        a1 = _mm256_fmadd_ps(_mm256_loadu_ps(q.add(i + 8)), _mm256_cvtph_ps(_mm_loadu_si128(k.add(i + 8) as *const __m128i)), a1);
+        a2 = _mm256_fmadd_ps(_mm256_loadu_ps(q.add(i + 16)), _mm256_cvtph_ps(_mm_loadu_si128(k.add(i + 16) as *const __m128i)), a2);
+        a3 = _mm256_fmadd_ps(_mm256_loadu_ps(q.add(i + 24)), _mm256_cvtph_ps(_mm_loadu_si128(k.add(i + 24) as *const __m128i)), a3);
+        i += 32;
+    }
+    let mut acc = _mm256_add_ps(_mm256_add_ps(a0, a1), _mm256_add_ps(a2, a3));
+    while i + 8 <= n {
+        let qv = _mm256_loadu_ps(q.add(i));
+        let kh = _mm_loadu_si128(k.add(i) as *const __m128i);
+        let kv = _mm256_cvtph_ps(kh);
+        acc = _mm256_fmadd_ps(qv, kv, acc);
+        i += 8;
+    }
+    let hi = _mm256_extractf128_ps(acc, 1);
+    let lo = _mm256_castps256_ps128(acc);
+    let s128 = _mm_add_ps(lo, hi);
+    let s64 = _mm_add_ps(s128, _mm_movehl_ps(s128, s128));
+    let s32 = _mm_add_ss(s64, _mm_shuffle_ps(s64, s64, 1));
+    let mut sum = _mm_cvtss_f32(s32);
+    while i < n {
+        sum += *q.add(i) * f16_to_f32(*k.add(i));
+        i += 1;
+    }
+    sum
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma", enable = "f16c")]
+unsafe fn axpy_f32_f16_avx2(y: *mut f32, v: *const u16, alpha: f32, n: usize) {
+    use std::arch::x86_64::*;
+    let av = _mm256_set1_ps(alpha);
+    let mut i = 0usize;
+    while i + 32 <= n {
+        let y0 = _mm256_loadu_ps(y.add(i));
+        let y1 = _mm256_loadu_ps(y.add(i + 8));
+        let y2 = _mm256_loadu_ps(y.add(i + 16));
+        let y3 = _mm256_loadu_ps(y.add(i + 24));
+        _mm256_storeu_ps(y.add(i), _mm256_fmadd_ps(av, _mm256_cvtph_ps(_mm_loadu_si128(v.add(i) as *const __m128i)), y0));
+        _mm256_storeu_ps(y.add(i + 8), _mm256_fmadd_ps(av, _mm256_cvtph_ps(_mm_loadu_si128(v.add(i + 8) as *const __m128i)), y1));
+        _mm256_storeu_ps(y.add(i + 16), _mm256_fmadd_ps(av, _mm256_cvtph_ps(_mm_loadu_si128(v.add(i + 16) as *const __m128i)), y2));
+        _mm256_storeu_ps(y.add(i + 24), _mm256_fmadd_ps(av, _mm256_cvtph_ps(_mm_loadu_si128(v.add(i + 24) as *const __m128i)), y3));
+        i += 32;
+    }
+    while i + 8 <= n {
+        let yv = _mm256_loadu_ps(y.add(i));
+        let vh = _mm_loadu_si128(v.add(i) as *const __m128i);
+        let vv = _mm256_cvtph_ps(vh);
+        _mm256_storeu_ps(y.add(i), _mm256_fmadd_ps(av, vv, yv));
+        i += 8;
+    }
+    while i < n {
+        *y.add(i) += alpha * f16_to_f32(*v.add(i));
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+#[inline]
+unsafe fn fast_exp_avx2(x: std::arch::x86_64::__m256) -> std::arch::x86_64::__m256 {
+    use std::arch::x86_64::*;
+    let x = _mm256_max_ps(_mm256_min_ps(x, _mm256_set1_ps(88.3762626647949)), _mm256_set1_ps(-88.3762626647949));
+    let n = _mm256_round_ps(_mm256_mul_ps(x, _mm256_set1_ps(1.4426950408889634)), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    let r = _mm256_fnmadd_ps(n, _mm256_set1_ps(0.693359375), x);
+    let r = _mm256_fnmadd_ps(n, _mm256_set1_ps(-2.12194440e-4), r);
+    // Degree-6 Taylor/minimax polynomial for exp(r) on [-0.3466, 0.3466] (< 1 ULP)
+    let mut y = _mm256_set1_ps(1.3888889e-3);
+    y = _mm256_fmadd_ps(y, r, _mm256_set1_ps(8.333334e-3));
+    y = _mm256_fmadd_ps(y, r, _mm256_set1_ps(4.1666668e-2));
+    y = _mm256_fmadd_ps(y, r, _mm256_set1_ps(1.6666667e-1));
+    y = _mm256_fmadd_ps(y, r, _mm256_set1_ps(0.5));
+    y = _mm256_fmadd_ps(y, r, _mm256_set1_ps(1.0));
+    y = _mm256_fmadd_ps(y, r, _mm256_set1_ps(1.0));
+    let ni = _mm256_add_epi32(_mm256_cvtps_epi32(n), _mm256_set1_epi32(127));
+    let pow2n = _mm256_castsi256_ps(_mm256_slli_epi32(ni, 23));
+    _mm256_mul_ps(y, pow2n)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn silu_mul_avx2(gate: *const f32, up: *const f32, out: *mut f32, n: usize) {
+    use std::arch::x86_64::*;
+    let one = _mm256_set1_ps(1.0);
+    let zero = _mm256_setzero_ps();
+    let mut i = 0usize;
+    while i + 8 <= n {
+        let g = _mm256_loadu_ps(gate.add(i));
+        let u = _mm256_loadu_ps(up.add(i));
+        let neg_g = _mm256_sub_ps(zero, g);
+        let e = fast_exp_avx2(neg_g);
+        let sig = _mm256_div_ps(g, _mm256_add_ps(one, e));
+        _mm256_storeu_ps(out.add(i), _mm256_mul_ps(sig, u));
+        i += 8;
+    }
+    while i < n {
+        let g = *gate.add(i);
+        *out.add(i) = (g / (1.0 + (-g).exp())) * *up.add(i);
+        i += 1;
+    }
+}
+
+#[inline(always)]
+fn silu_mul_slice(gate: &[f32], up: &[f32], out: &mut [f32]) {
+    let n = out.len();
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+            unsafe { silu_mul_avx2(gate.as_ptr(), up.as_ptr(), out.as_mut_ptr(), n); }
+            return;
+        }
+    }
+    for j in 0..n {
+        out[j] = silu(gate[j]) * up[j];
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn softmax_inplace_avx2(scores: *mut f32, n: usize, max_s: f32) {
+    use std::arch::x86_64::*;
+    let vmax = _mm256_set1_ps(max_s);
+    let mut vsum = _mm256_setzero_ps();
+    let mut i = 0usize;
+    while i + 8 <= n {
+        let s = _mm256_loadu_ps(scores.add(i));
+        let e = fast_exp_avx2(_mm256_sub_ps(s, vmax));
+        _mm256_storeu_ps(scores.add(i), e);
+        vsum = _mm256_add_ps(vsum, e);
+        i += 8;
+    }
+    let hi = _mm256_extractf128_ps(vsum, 1);
+    let lo = _mm256_castps256_ps128(vsum);
+    let s128 = _mm_add_ps(lo, hi);
+    let s64 = _mm_add_ps(s128, _mm_movehl_ps(s128, s128));
+    let s32 = _mm_add_ss(s64, _mm_shuffle_ps(s64, s64, 1));
+    let mut sum_e = _mm_cvtss_f32(s32);
+    while i < n {
+        let e = (*scores.add(i) - max_s).exp();
+        *scores.add(i) = e;
+        sum_e += e;
+        i += 1;
+    }
+    let inv_e = 1.0f32 / (sum_e + 1e-9);
+    let vinv = _mm256_set1_ps(inv_e);
+    let mut j = 0usize;
+    while j + 8 <= n {
+        let s = _mm256_loadu_ps(scores.add(j));
+        _mm256_storeu_ps(scores.add(j), _mm256_mul_ps(s, vinv));
+        j += 8;
+    }
+    while j < n {
+        *scores.add(j) *= inv_e;
+        j += 1;
+    }
+}
+
+#[inline(always)]
+fn softmax_inplace_slice(scores: &mut [f32], max_s: f32) {
+    let n = scores.len();
+    #[cfg(target_arch = "x86_64")]
+    {
+        if n >= 8 && std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+            unsafe { softmax_inplace_avx2(scores.as_mut_ptr(), n, max_s); }
+            return;
+        }
+    }
+    let mut sum_e = 0.0f32;
+    for s in scores.iter_mut() {
+        let e = (*s - max_s).exp();
+        *s = e;
+        sum_e += e;
+    }
+    let inv_e = 1.0f32 / (sum_e + 1e-9);
+    for s in scores.iter_mut() {
+        *s *= inv_e;
+    }
+}
+
+#[inline(always)]
+fn dot_f32_f16(q: &[f32], k: &[u16]) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma")
+            && std::arch::is_x86_feature_detected!("f16c")
+        {
+            return unsafe { dot_f32_f16_avx2(q.as_ptr(), k.as_ptr(), q.len()) };
+        }
+    }
+    let mut sum = 0.0f32;
+    for j in 0..q.len() {
+        sum += q[j] * f16_to_f32(k[j]);
+    }
+    sum
+}
+
+#[inline(always)]
+fn axpy_f32_f16(y: &mut [f32], v: &[u16], alpha: f32) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma")
+            && std::arch::is_x86_feature_detected!("f16c")
+        {
+            unsafe { axpy_f32_f16_avx2(y.as_mut_ptr(), v.as_ptr(), alpha, y.len()); }
+            return;
+        }
+    }
+    for j in 0..y.len() {
+        y[j] += alpha * f16_to_f32(v[j]);
+    }
+}
+
 #[derive(Clone)]
 pub enum LayerState {
     RgLru {
@@ -46,8 +299,8 @@ pub enum LayerState {
         w: usize,
     },
     GqaAttn {
-        k_cache: Vec<f32>,
-        v_cache: Vec<f32>,
+        k_cache: Vec<u16>,
+        v_cache: Vec<u16>,
         pos: usize,
         max_ctx: usize,
     },
@@ -88,8 +341,8 @@ impl LraState {
                     let kv_heads = cfg.delta_heads.max(1);
                     let hd = cfg.delta_head_dim.max(ahd);
                     layers.push(LayerState::GqaAttn {
-                        k_cache: vec![0.0; kv_heads * max_ctx * hd],
-                        v_cache: vec![0.0; kv_heads * max_ctx * hd],
+                        k_cache: vec![0u16; kv_heads * max_ctx * hd],
+                        v_cache: vec![0u16; kv_heads * max_ctx * hd],
                         pos: 0,
                         max_ctx,
                     });
@@ -108,10 +361,10 @@ impl LraState {
                 LayerState::DeltaNet { s, c } => (s.len() + c.len()) * 4,
                 LayerState::LocalAttn {
                     k_cache, v_cache, ..
-                }
-                | LayerState::GqaAttn {
-                    k_cache, v_cache, ..
                 } => (k_cache.len() + v_cache.len()) * 4,
+                LayerState::GqaAttn {
+                    k_cache, v_cache, ..
+                } => (k_cache.len() + v_cache.len()) * 2,
             })
             .sum()
     }
@@ -146,8 +399,8 @@ impl LraState {
                     pos,
                     ..
                 } => {
-                    k_cache.fill(0.0);
-                    v_cache.fill(0.0);
+                    k_cache.fill(0);
+                    v_cache.fill(0);
                     *pos = 0;
                 }
             }
@@ -300,12 +553,20 @@ impl Drop for LraState {
                 }
                 LayerState::LocalAttn {
                     k_cache, v_cache, ..
-                }
-                | LayerState::GqaAttn {
-                    k_cache, v_cache, ..
                 } => {
                     volatile_zero(k_cache);
                     volatile_zero(v_cache);
+                }
+                LayerState::GqaAttn {
+                    k_cache, v_cache, ..
+                } => {
+                    for x in k_cache.iter_mut() {
+                        unsafe { std::ptr::write_volatile(x, 0u16); }
+                    }
+                    for x in v_cache.iter_mut() {
+                        unsafe { std::ptr::write_volatile(x, 0u16); }
+                    }
+                    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
                 }
             }
         }
@@ -913,13 +1174,7 @@ impl<'a, B: ComputeBackend> ArchipielagoEngine<'a, B> {
                             }
                         }
 
-                        let mut sum_e = 0.0f32;
-                        for t in 0..cur_len {
-                            let e = (sc.scores[t] - max_s).exp();
-                            sc.scores[t] = e;
-                            sum_e += e;
-                        }
-                        let inv_e = 1.0f32 / (sum_e + 1e-9);
+                        softmax_inplace_slice(&mut sc.scores[..cur_len], max_s);
                         let yh = &mut sc.y_in[h * hd..(h + 1) * hd];
                         yh.fill(0.0);
                         for t in 0..cur_len {
@@ -927,7 +1182,7 @@ impl<'a, B: ComputeBackend> ArchipielagoEngine<'a, B> {
                             if slot >= w_win {
                                 slot -= w_win;
                             }
-                            let w_att = sc.scores[t] * inv_e;
+                            let w_att = sc.scores[t];
                             let vt = &v_cache[vc_base + slot * hd..vc_base + (slot + 1) * hd];
                             self.backend.axpy_f32(yh, vt, w_att);
                         }
@@ -1004,12 +1259,16 @@ impl<'a, B: ComputeBackend> ArchipielagoEngine<'a, B> {
                             sc.qkv[kbase + half + j] = x0 * st[j] + x1 * ct[j];
                         }
                         let c_off = (kh * (*max_ctx) + cur_pos) * hd;
-                        k_cache[c_off..c_off + hd].copy_from_slice(&sc.qkv[kbase..kbase + hd]);
+                        for j in 0..hd {
+                            k_cache[c_off + j] = f32_to_f16(sc.qkv[kbase + j]);
+                        }
                         let vbase = d + kv_dim + kh * hd;
-                        v_cache[c_off..c_off + hd].copy_from_slice(&sc.qkv[vbase..vbase + hd]);
+                        for j in 0..hd {
+                            v_cache[c_off + j] = f32_to_f16(sc.qkv[vbase + j]);
+                        }
                     }
 
-                    // GQA Scaled Dot-Product Attention
+                    // GQA Scaled Dot-Product Attention (FP16 KV cache -> 50% RAM & bandwidth)
                     let inv_sqrt_d = 1.0f32 / (hd as f32).sqrt();
                     for h in 0..n_q {
                         let kh = h / group;
@@ -1018,23 +1277,17 @@ impl<'a, B: ComputeBackend> ArchipielagoEngine<'a, B> {
                         let mut max_s = -1e30f32;
                         for t in 0..seq_len_now {
                             let kt = &k_cache[kc_base + t * hd..kc_base + (t + 1) * hd];
-                            let s_val = self.backend.dot_f32(qh, kt) * inv_sqrt_d;
+                            let s_val = dot_f32_f16(qh, kt) * inv_sqrt_d;
                             sc.scores[t] = s_val;
                             if s_val > max_s { max_s = s_val; }
                         }
-                        let mut sum_e = 0.0f32;
-                        for t in 0..seq_len_now {
-                            let e = (sc.scores[t] - max_s).exp();
-                            sc.scores[t] = e;
-                            sum_e += e;
-                        }
-                        let inv_e = 1.0f32 / (sum_e + 1e-9);
+                        softmax_inplace_slice(&mut sc.scores[..seq_len_now], max_s);
                         let yh = &mut sc.y_in[h * hd..(h + 1) * hd];
                         yh.fill(0.0);
                         for t in 0..seq_len_now {
-                            let w_att = sc.scores[t] * inv_e;
+                            let w_att = sc.scores[t];
                             let vt = &v_cache[kc_base + t * hd..kc_base + (t + 1) * hd];
-                            self.backend.axpy_f32(yh, vt, w_att);
+                            axpy_f32_f16(yh, vt, w_att);
                         }
                     }
 
@@ -1059,9 +1312,7 @@ impl<'a, B: ComputeBackend> ArchipielagoEngine<'a, B> {
                 2 * h_sh,
                 d,
             );
-            for j in 0..h_sh {
-                sc.sh_mid[j] = silu(sc.sh_u[j]) * sc.sh_u[h_sh + j];
-            }
+            silu_mul_slice(&sc.sh_u[..h_sh], &sc.sh_u[h_sh..2 * h_sh], &mut sc.sh_mid[..h_sh]);
             self.backend.gemv_quant(
                 self.qmode,
                 lw.sh_dn_q,
@@ -1115,9 +1366,7 @@ impl<'a, B: ComputeBackend> ArchipielagoEngine<'a, B> {
                 2 * h_ex,
                 d,
             );
-            for j in 0..h_ex {
-                sc.ex_m0[j] = silu(sc.ex_u0[j]) * sc.ex_u0[h_ex + j];
-            }
+            silu_mul_slice(&sc.ex_u0[..h_ex], &sc.ex_u0[h_ex..2 * h_ex], &mut sc.ex_m0[..h_ex]);
             self.backend.gemv_quant(
                 self.qmode,
                 &lw.w_dn_q[e0 * self.dn_q_stride..(e0 + 1) * self.dn_q_stride],
@@ -1139,9 +1388,7 @@ impl<'a, B: ComputeBackend> ArchipielagoEngine<'a, B> {
                 2 * h_ex,
                 d,
             );
-            for j in 0..h_ex {
-                sc.ex_m1[j] = silu(sc.ex_u1[j]) * sc.ex_u1[h_ex + j];
-            }
+            silu_mul_slice(&sc.ex_u1[..h_ex], &sc.ex_u1[h_ex..2 * h_ex], &mut sc.ex_m1[..h_ex]);
             self.backend.gemv_quant(
                 self.qmode,
                 &lw.w_dn_q[e1 * self.dn_q_stride..(e1 + 1) * self.dn_q_stride],
@@ -1191,7 +1438,8 @@ impl<'a, B: ComputeBackend> ArchipielagoEngine<'a, B> {
             return Ok(());
         }
 
-        const CHUNK: usize = 32;
+        const MAX_CHUNK: usize = 128;
+        let chunk_cap = tok_ids.len().min(MAX_CHUNK);
         let cfg = &self.cart.header.config;
         let d = cfg.d_model;
         let m_rg = cfg.rglru_m;
@@ -1202,36 +1450,40 @@ impl<'a, B: ComputeBackend> ArchipielagoEngine<'a, B> {
         let h_ex = cfg.h_expert;
         let n_exp = cfg.num_experts;
 
-        let mut x_b = vec![0.0f32; CHUNK * d];
-        let mut z_b = vec![0.0f32; CHUNK * d];
-        let mut proj_b = vec![0.0f32; CHUNK * d];
-        let mut vg_b = vec![0.0f32; CHUNK * 2 * m_rg];
-        let mut vc_b = vec![0.0f32; CHUNK * m_rg];
-        let mut dt1_b_buf = vec![0.0f32; CHUNK * r_rg];
-        let mut dt2_b_buf = vec![0.0f32; CHUNK * m_rg];
-        let mut y_rg_b = vec![0.0f32; CHUNK * m_rg];
-        let mut qkv_b = vec![0.0f32; CHUNK * max_qkv];
-        let mut gate_b = vec![0.0f32; CHUNK * inner];
-        let mut y_in_b = vec![0.0f32; CHUNK * inner.max(d).max(cfg.attn_heads * cfg.delta_head_dim)];
+        let has_rg = cfg.layer_types.contains(&0);
+        let has_dn = cfg.layer_types.contains(&1);
+        let has_gqa = cfg.layer_types.contains(&3);
+        let mut x_b = vec![0.0f32; chunk_cap * d];
+        let mut z_b = vec![0.0f32; chunk_cap * d];
+        let mut proj_b = vec![0.0f32; chunk_cap * d];
+        let mut vg_b = vec![0.0f32; if has_rg { chunk_cap * 2 * m_rg } else { 0 }];
+        let mut vc_b = vec![0.0f32; if has_rg { chunk_cap * m_rg } else { 0 }];
+        let mut dt1_b_buf = vec![0.0f32; if has_rg { chunk_cap * r_rg } else { 0 }];
+        let mut dt2_b_buf = vec![0.0f32; if has_rg { chunk_cap * m_rg } else { 0 }];
+        let mut y_rg_b = vec![0.0f32; if has_rg { chunk_cap * m_rg } else { 0 }];
+        let mut qkv_b = vec![0.0f32; if has_dn || cfg.layer_types.contains(&2) { chunk_cap * max_qkv } else { 0 }];
+        let mut gate_b = vec![0.0f32; if has_dn { chunk_cap * inner } else { 0 }];
+        let mut y_in_b = vec![0.0f32; chunk_cap * inner.max(d).max(cfg.attn_heads * cfg.delta_head_dim)];
         let gqa_q_dim = cfg.attn_heads * cfg.delta_head_dim;
         let gqa_kv_dim = cfg.delta_heads * cfg.delta_head_dim;
-        let has_gqa = cfg.layer_types.contains(&3);
-        let mut gqa_q_b = vec![0.0f32; if has_gqa { CHUNK * gqa_q_dim } else { 0 }];
-        let mut gqa_k_b = vec![0.0f32; if has_gqa { CHUNK * gqa_kv_dim } else { 0 }];
-        let mut gqa_v_b = vec![0.0f32; if has_gqa { CHUNK * gqa_kv_dim } else { 0 }];
-        let mut sh_u_b = vec![0.0f32; CHUNK * 2 * h_sh];
-        let mut sh_m_b = vec![0.0f32; CHUNK * h_sh];
-        let mut sh_o_b = vec![0.0f32; CHUNK * d];
+        let mut gqa_q_b = vec![0.0f32; if has_gqa { chunk_cap * gqa_q_dim } else { 0 }];
+        let mut gqa_k_b = vec![0.0f32; if has_gqa { chunk_cap * gqa_kv_dim } else { 0 }];
+        let mut gqa_v_b = vec![0.0f32; if has_gqa { chunk_cap * gqa_kv_dim } else { 0 }];
+        let mut sh_u_b = vec![0.0f32; chunk_cap * 2 * h_sh];
+        let mut sh_m_b = vec![0.0f32; chunk_cap * h_sh];
+        let mut sh_o_b = vec![0.0f32; chunk_cap * d];
 
         // Expert-grouped scratch for batched MoE GEMM
-        let mut exp_x = vec![0.0f32; CHUNK * d];
-        let mut exp_u = vec![0.0f32; CHUNK * 2 * h_ex];
-        let mut exp_m = vec![0.0f32; CHUNK * h_ex];
-        let mut exp_o = vec![0.0f32; CHUNK * d];
-        let mut exp_buckets: Vec<Vec<(usize, f32)>> = (0..n_exp).map(|_| Vec::with_capacity(CHUNK)).collect();
+        let mut exp_x = vec![0.0f32; if n_exp > 0 { chunk_cap * d } else { 0 }];
+        let mut exp_u = vec![0.0f32; if n_exp > 0 { chunk_cap * 2 * h_ex } else { 0 }];
+        let mut exp_m = vec![0.0f32; if n_exp > 0 { chunk_cap * h_ex } else { 0 }];
+        let mut exp_o = vec![0.0f32; if n_exp > 0 { chunk_cap * d } else { 0 }];
+        let mut exp_buckets: Vec<Vec<(usize, f32)>> = (0..n_exp).map(|_| Vec::with_capacity(chunk_cap)).collect();
 
-        let total_chunks = (tok_ids.len() + CHUNK - 1) / CHUNK;
-        for (c_idx_chunk, chunk) in tok_ids.chunks(CHUNK).enumerate() {
+        let prof = std::env::var_os("ARCHIPIELAGO_PROFILE").is_some();
+        let (mut t_qkv, mut t_attn, mut t_out, mut t_up, mut t_silu, mut t_dn, mut t_head) = (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
+        let total_chunks = (tok_ids.len() + chunk_cap - 1) / chunk_cap;
+        for (c_idx_chunk, chunk) in tok_ids.chunks(chunk_cap).enumerate() {
             let b_len = chunk.len();
             let is_last_chunk = c_idx_chunk + 1 == total_chunks;
 
@@ -1591,13 +1843,7 @@ impl<'a, B: ComputeBackend> ArchipielagoEngine<'a, B> {
                                     }
                                 }
 
-                                let mut sum_e = 0.0f32;
-                                for t in 0..cur_len {
-                                    let e = (sc.scores[t] - max_s).exp();
-                                    sc.scores[t] = e;
-                                    sum_e += e;
-                                }
-                                let inv_e = 1.0f32 / (sum_e + 1e-9);
+                                softmax_inplace_slice(&mut sc.scores[..cur_len], max_s);
                                 let yh = &mut y_in[h * hd..(h + 1) * hd];
                                 yh.fill(0.0);
                                 for t in 0..cur_len {
@@ -1605,7 +1851,7 @@ impl<'a, B: ComputeBackend> ArchipielagoEngine<'a, B> {
                                     if slot >= w_win {
                                         slot -= w_win;
                                     }
-                                    let w_att = sc.scores[t] * inv_e;
+                                    let w_att = sc.scores[t];
                                     let vt = &v_cache[vc_base + slot * hd..vc_base + (slot + 1) * hd];
                                     for j in 0..hd {
                                         yh[j] += w_att * vt[j];
@@ -1660,6 +1906,7 @@ impl<'a, B: ComputeBackend> ArchipielagoEngine<'a, B> {
                         let mc = *max_ctx;
                         let inv_sqrt_d = 1.0f32 / (hd as f32).sqrt();
 
+                        let _t0 = if prof { Some(std::time::Instant::now()) } else { None };
                         self.backend.gemm_quant(
                             self.qmode,
                             q_q,
@@ -1693,6 +1940,8 @@ impl<'a, B: ComputeBackend> ArchipielagoEngine<'a, B> {
                             kv_dim,
                             d,
                         );
+                        if let Some(t) = _t0 { t_qkv += t.elapsed().as_secs_f64() * 1000.0; }
+                        let _t1 = if prof { Some(std::time::Instant::now()) } else { None };
 
                         for t_tok in 0..b_len {
                             let p = *pos;
@@ -1716,20 +1965,22 @@ impl<'a, B: ComputeBackend> ArchipielagoEngine<'a, B> {
                                     qt[base + j + half] = x1 * ct[j] + x0 * st_tab[j];
                                 }
                             }
-                            // Split-half RoPE on K + store K, V into cache
+                            // Split-half RoPE on K + store K, V into FP16 cache
                             for kh in 0..n_kv {
                                 let base = kh * hd;
                                 let kc_off = kh * mc * hd + p_slot * hd;
                                 for j in 0..half {
                                     let x0 = kt[base + j];
                                     let x1 = kt[base + j + half];
-                                    k_cache[kc_off + j] = x0 * ct[j] - x1 * st_tab[j];
-                                    k_cache[kc_off + j + half] = x1 * ct[j] + x0 * st_tab[j];
+                                    k_cache[kc_off + j] = f32_to_f16(x0 * ct[j] - x1 * st_tab[j]);
+                                    k_cache[kc_off + j + half] = f32_to_f16(x1 * ct[j] + x0 * st_tab[j]);
                                 }
-                                v_cache[kc_off..kc_off + hd].copy_from_slice(&vt[base..base + hd]);
+                                for j in 0..hd {
+                                    v_cache[kc_off + j] = f32_to_f16(vt[base + j]);
+                                }
                             }
 
-                            // Causal GQA attention
+                            // Causal GQA attention (FP16 KV cache)
                             for h in 0..n_heads {
                                 let kh = h / groups;
                                 let qh = &qt[h * hd..(h + 1) * hd];
@@ -1737,35 +1988,25 @@ impl<'a, B: ComputeBackend> ArchipielagoEngine<'a, B> {
                                 let mut max_s = -1e30f32;
                                 for t in 0..seq_len {
                                     let k_row = &k_cache[kc_base + t * hd..kc_base + (t + 1) * hd];
-                                    let mut dot = 0.0f32;
-                                    for j in 0..hd {
-                                        dot += qh[j] * k_row[j];
-                                    }
-                                    let sv = dot * inv_sqrt_d;
+                                    let sv = dot_f32_f16(qh, k_row) * inv_sqrt_d;
                                     sc.scores[t] = sv;
                                     if sv > max_s {
                                         max_s = sv;
                                     }
                                 }
-                                let mut sum_e = 0.0f32;
-                                for t in 0..seq_len {
-                                    let e = (sc.scores[t] - max_s).exp();
-                                    sc.scores[t] = e;
-                                    sum_e += e;
-                                }
-                                let inv_e = 1.0f32 / (sum_e + 1e-9);
+                                softmax_inplace_slice(&mut sc.scores[..seq_len], max_s);
                                 let yh = &mut y_in[h * hd..(h + 1) * hd];
                                 yh.fill(0.0);
                                 for t in 0..seq_len {
-                                    let w_att = sc.scores[t] * inv_e;
+                                    let w_att = sc.scores[t];
                                     let v_row = &v_cache[kc_base + t * hd..kc_base + (t + 1) * hd];
-                                    for j in 0..hd {
-                                        yh[j] += w_att * v_row[j];
-                                    }
+                                    axpy_f32_f16(yh, v_row, w_att);
                                 }
                             }
                             *pos = (p + 1).min(mc - 1);
                         }
+                        if let Some(t) = _t1 { t_attn += t.elapsed().as_secs_f64() * 1000.0; }
+                        let _t2 = if prof { Some(std::time::Instant::now()) } else { None };
 
                         self.backend.gemm_quant(
                             self.qmode,
@@ -1778,6 +2019,7 @@ impl<'a, B: ComputeBackend> ArchipielagoEngine<'a, B> {
                             d,
                             q_dim,
                         );
+                        if let Some(t) = _t2 { t_out += t.elapsed().as_secs_f64() * 1000.0; }
                         for idx in 0..(b_len * d) {
                             x_b[idx] += proj_b[idx];
                         }
@@ -1828,6 +2070,7 @@ impl<'a, B: ComputeBackend> ArchipielagoEngine<'a, B> {
                 }
 
                 // Batched Shared SwiGLU
+                let _t3 = if prof { Some(std::time::Instant::now()) } else { None };
                 self.backend.gemm_quant(
                     self.qmode,
                     lw.sh_up_q,
@@ -1839,13 +2082,15 @@ impl<'a, B: ComputeBackend> ArchipielagoEngine<'a, B> {
                     2 * h_sh,
                     d,
                 );
+                if let Some(t) = _t3 { t_up += t.elapsed().as_secs_f64() * 1000.0; }
+                let _t4 = if prof { Some(std::time::Instant::now()) } else { None };
                 for t in 0..b_len {
                     let su = &sh_u_b[t * 2 * h_sh..(t + 1) * 2 * h_sh];
                     let sm = &mut sh_m_b[t * h_sh..(t + 1) * h_sh];
-                    for j in 0..h_sh {
-                        sm[j] = silu(su[j]) * su[h_sh + j];
-                    }
+                    silu_mul_slice(&su[..h_sh], &su[h_sh..2 * h_sh], sm);
                 }
+                if let Some(t) = _t4 { t_silu += t.elapsed().as_secs_f64() * 1000.0; }
+                let _t5 = if prof { Some(std::time::Instant::now()) } else { None };
                 self.backend.gemm_quant(
                     self.qmode,
                     lw.sh_dn_q,
@@ -1857,6 +2102,7 @@ impl<'a, B: ComputeBackend> ArchipielagoEngine<'a, B> {
                     d,
                     h_sh,
                 );
+                if let Some(t) = _t5 { t_dn += t.elapsed().as_secs_f64() * 1000.0; }
                 for idx in 0..(b_len * d) {
                     x_b[idx] += sh_o_b[idx];
                 }
@@ -1884,9 +2130,7 @@ impl<'a, B: ComputeBackend> ArchipielagoEngine<'a, B> {
                     for k_i in 0..cnt {
                         let eu = &exp_u[k_i * 2 * h_ex..(k_i + 1) * 2 * h_ex];
                         let em = &mut exp_m[k_i * h_ex..(k_i + 1) * h_ex];
-                        for j in 0..h_ex {
-                            em[j] = silu(eu[j]) * eu[h_ex + j];
-                        }
+                        silu_mul_slice(&eu[..h_ex], &eu[h_ex..2 * h_ex], em);
                     }
                     self.backend.gemm_quant(
                         self.qmode,
@@ -1910,6 +2154,7 @@ impl<'a, B: ComputeBackend> ArchipielagoEngine<'a, B> {
             }
 
             if is_last_chunk && compute_last_logits {
+                let _t6 = if prof { Some(std::time::Instant::now()) } else { None };
                 let last_x = &x_b[(b_len - 1) * d..b_len * d];
                 self.backend.rmsnorm(last_x, self.norm_w, &mut sc.z);
                 self.backend.gemv_quant(
@@ -1922,7 +2167,14 @@ impl<'a, B: ComputeBackend> ArchipielagoEngine<'a, B> {
                     cfg.vocab_size,
                     d,
                 );
+                if let Some(t) = _t6 { t_head += t.elapsed().as_secs_f64() * 1000.0; }
             }
+        }
+        if prof {
+            eprintln!(
+                "[PROFILE PREFILL n={}] qkv={:.1}ms attn={:.1}ms out={:.1}ms ffn_up={:.1}ms silu={:.1}ms ffn_dn={:.1}ms head={:.1}ms",
+                tok_ids.len(), t_qkv, t_attn, t_out, t_up, t_silu, t_dn, t_head
+            );
         }
         Ok(())
     }

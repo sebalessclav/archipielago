@@ -17,7 +17,7 @@ from pathlib import Path
 import numpy as np
 import torch
 from huggingface_hub import snapshot_download
-from safetensors.torch import load_file
+from safetensors import safe_open
 
 
 def quantize_int8_rowwise(t: torch.Tensor) -> tuple[bytes, bytes]:
@@ -102,21 +102,39 @@ def build_tok1_bytes(tok_json_path: Path, vocab_size: int) -> bytes:
     return bytes(out)
 
 
-def load_all_weights(model_dir: Path) -> dict[str, torch.Tensor]:
-    index_path = model_dir / "model.safetensors.index.json"
-    weights: dict[str, torch.Tensor] = {}
-    if index_path.exists():
-        with open(index_path, "r", encoding="utf-8") as f:
-            idx = json.load(f)
-        shard_files = sorted(set(idx["weight_map"].values()))
-        for sf in shard_files:
-            weights.update(load_file(str(model_dir / sf), device="cpu"))
-    else:
-        sf = model_dir / "model.safetensors"
-        if not sf.exists():
-            raise FileNotFoundError(f"No model.safetensors found in {model_dir}")
-        weights.update(load_file(str(sf), device="cpu"))
-    return weights
+class LazySafetensors:
+    """Memory-mapped lazy tensor reader so 3B/7B/14B models pack in <500 MB RAM."""
+
+    def __init__(self, model_dir: Path) -> None:
+        self.handles = []
+        self.key_to_handle: dict[str, object] = {}
+        index_path = model_dir / "model.safetensors.index.json"
+        if index_path.exists():
+            with open(index_path, "r", encoding="utf-8") as f:
+                idx = json.load(f)
+            shard_files = sorted(set(idx["weight_map"].values()))
+            for sf in shard_files:
+                h = safe_open(str(model_dir / sf), framework="pt", device="cpu")
+                self.handles.append(h)
+                for k in h.keys():
+                    self.key_to_handle[k] = h
+        else:
+            sf = model_dir / "model.safetensors"
+            if not sf.exists():
+                raise FileNotFoundError(f"No model.safetensors found in {model_dir}")
+            h = safe_open(str(sf), framework="pt", device="cpu")
+            self.handles.append(h)
+            for k in h.keys():
+                self.key_to_handle[k] = h
+
+    def __contains__(self, key: str) -> bool:
+        return key in self.key_to_handle
+
+    def __getitem__(self, key: str) -> torch.Tensor:
+        return self.key_to_handle[key].get_tensor(key)
+
+    def get(self, key: str, default=None):
+        return self[key] if key in self.key_to_handle else default
 
 
 def main() -> None:
@@ -162,16 +180,23 @@ def main() -> None:
         f"rope_theta={rope_theta:.0f} (pos_mode={pos_mode})"
     )
 
-    weights = load_all_weights(model_dir)
-    blobs = bytearray()
+    weights = LazySafetensors(model_dir)
+    out_path = Path(args.out)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    blob_tmp = out_path.with_suffix(".blobs.tmp")
     meta: list[tuple[str, int, int]] = []
+    blob_pos = 0
+    bf = open(blob_tmp, "wb")
 
     def add_blob(name: str, data: bytes) -> None:
-        pad = (64 - (len(blobs) % 64)) % 64
+        nonlocal blob_pos
+        pad = (64 - (blob_pos % 64)) % 64
         if pad:
-            blobs.extend(b"\x00" * pad)
-        off = len(blobs)
-        blobs.extend(data)
+            bf.write(b"\x00" * pad)
+            blob_pos += pad
+        off = blob_pos
+        bf.write(data)
+        blob_pos += len(data)
         meta.append((name, off, len(data)))
 
     def add_f32(name: str, t: torch.Tensor) -> None:
@@ -213,12 +238,15 @@ def main() -> None:
         add_quant(f"L{i}.sh_dn", weights[f"{p}.mlp.down_proj.weight"])
 
     tok_bytes = build_tok1_bytes(model_dir / "tokenizer.json", vocab_size)
-    pad = (64 - (len(blobs) % 64)) % 64
+    pad = (64 - (blob_pos % 64)) % 64
     if pad:
-        blobs.extend(b"\x00" * pad)
-    tok_off = len(blobs)
-    blobs.extend(tok_bytes)
+        bf.write(b"\x00" * pad)
+        blob_pos += pad
+    tok_off = blob_pos
+    bf.write(tok_bytes)
+    blob_pos += len(tok_bytes)
     tok_len = len(tok_bytes)
+    bf.close()
 
     abi_str = f"ARCHIPIELAGO-GQA-{cfg.get('model_type', 'transformer').upper()}"
     abi_b = abi_str.encode("utf-8")
@@ -262,13 +290,17 @@ def main() -> None:
     if hdr_pad:
         hdr.extend(b"\x00" * hdr_pad)
 
-    out_path = Path(args.out)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
     with open(out_path, "wb") as f:
         f.write(hdr)
-        f.write(blobs)
+        with open(blob_tmp, "rb") as rf:
+            while True:
+                chunk = rf.read(8 * 1024 * 1024)
+                if not chunk:
+                    break
+                f.write(chunk)
+    blob_tmp.unlink(missing_ok=True)
 
-    size_mib = (len(hdr) + len(blobs)) / (1024 * 1024)
+    size_mib = (len(hdr) + blob_pos) / (1024 * 1024)
     print(f"[pack_hf] Wrote {out_path} ({size_mib:.2f} MiB, {len(meta)} tensors, TOK1={tok_len/1024:.1f} KiB) in {time.time() - t0:.1f}s")
 
 
