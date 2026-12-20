@@ -958,7 +958,9 @@ __kernel void gnorm_dw(__global const float* dout, __global const float* y, __gl
 #define LA_J (LA_HD / 16)
 
 // Online softmax over the key chunks; writes o and lse = max + log(sum).
+// When is_rel != 0, applies relative RoPE rotation by dist = t - s between q_t and k_s.
 __kernel void la_fwd(__global const float* qh, __global const float* kh, __global const float* qkv,
+                     __global const float* cos_tab, __global const float* sin_tab, int is_rel,
                      __global float* o, __global float* lse, int T, int H, int W) {
     __local float lq[16][LA_HD + 1];
     __local float lk[32][LA_HD + 1];
@@ -968,6 +970,7 @@ __kernel void la_fwd(__global const float* qh, __global const float* kh, __globa
     int g = get_group_id(0), qb = g % nqb, bh = g / nqb, b = bh / H, h = bh - b * H;
     int tid = get_local_id(0), qi = tid >> 4, l = tid & 15;
     int D = H * LA_HD, q0 = qb * 16, t = q0 + qi;
+    int half_d = LA_HD >> 1;
     long base = (long)b * T;
     float scale = 1.0f / sqrt((float)LA_HD);
     for (int i = tid; i < 16 * LA_HD; i += 256) {
@@ -989,9 +992,25 @@ __kernel void la_fwd(__global const float* qh, __global const float* kh, __globa
         barrier(CLK_LOCAL_MEM_FENCE);
         for (int kk = l; kk < 32; kk += 16) {
             int s = s0 + kk;
+            int valid = (t < T && s <= t && s > t - W);
             float d = 0.0f;
-            for (int j = 0; j < LA_HD; j++) d = fma(lq[qi][j], lk[kk][j], d);
-            sc[qi][kk] = (t < T && s <= t && s > t - W) ? d * scale : -1e30f;
+            if (valid) {
+                if (is_rel) {
+                    int dist = t - s;
+                    __global const float* ct = cos_tab + dist * half_d;
+                    __global const float* st = sin_tab + dist * half_d;
+                    for (int j = 0; j < half_d; j++) {
+                        float q0v = lq[qi][2 * j], q1v = lq[qi][2 * j + 1];
+                        float c = ct[j], sn = st[j];
+                        float qr0 = q0v * c - q1v * sn;
+                        float qr1 = q0v * sn + q1v * c;
+                        d = fma(qr0, lk[kk][2 * j], fma(qr1, lk[kk][2 * j + 1], d));
+                    }
+                } else {
+                    for (int j = 0; j < LA_HD; j++) d = fma(lq[qi][j], lk[kk][j], d);
+                }
+            }
+            sc[qi][kk] = valid ? d * scale : -1e30f;
         }
         barrier(CLK_LOCAL_MEM_FENCE);
         float cmax = m;
@@ -1028,8 +1047,9 @@ __kernel void la_bwd_pre(__global const float* dO, __global const float* O, __gl
     if (lid == 0) Dt[row] = red[0];
 }
 
-// dq_t = scale * sum_s P_ts (dO_t . v_s - D_t) k_s, 16 queries per group.
+// dq_t = scale * sum_s P_ts (dO_t . v_s - D_t) R(-dist) k_s, 16 queries per group.
 __kernel void la_bwd_dq(__global const float* qh, __global const float* kh, __global const float* qkv,
+                        __global const float* cos_tab, __global const float* sin_tab, int is_rel,
                         __global const float* dO, __global const float* lse, __global const float* Dt,
                         __global float* dq, int T, int H, int W) {
     __local float lq[16][LA_HD + 1];
@@ -1041,6 +1061,7 @@ __kernel void la_bwd_dq(__global const float* qh, __global const float* kh, __gl
     int g = get_group_id(0), qb = g % nqb, bh = g / nqb, b = bh / H, h = bh - b * H;
     int tid = get_local_id(0), qi = tid >> 4, l = tid & 15;
     int D = H * LA_HD, q0 = qb * 16, t = q0 + qi;
+    int half_d = LA_HD >> 1;
     long base = (long)b * T;
     float scale = 1.0f / sqrt((float)LA_HD);
     for (int i = tid; i < 16 * LA_HD; i += 256) {
@@ -1066,22 +1087,58 @@ __kernel void la_bwd_dq(__global const float* qh, __global const float* kh, __gl
         barrier(CLK_LOCAL_MEM_FENCE);
         for (int kk = l; kk < 32; kk += 16) {
             int s = s0 + kk;
+            int valid = (t < T && s <= t && s > t - W);
             float d = 0.0f, dp = 0.0f;
-            for (int j = 0; j < LA_HD; j++) { d = fma(lq[qi][j], lk[kk][j], d); dp = fma(ldo[qi][j], lv[kk][j], dp); }
-            lds[qi][kk] = (t < T && s <= t && s > t - W) ? exp(d * scale - rl) * (dp - rd) : 0.0f;
+            if (valid) {
+                if (is_rel) {
+                    int dist = t - s;
+                    __global const float* ct = cos_tab + dist * half_d;
+                    __global const float* st = sin_tab + dist * half_d;
+                    for (int j = 0; j < half_d; j++) {
+                        float q0v = lq[qi][2 * j], q1v = lq[qi][2 * j + 1];
+                        float c = ct[j], sn = st[j];
+                        float qr0 = q0v * c - q1v * sn;
+                        float qr1 = q0v * sn + q1v * c;
+                        d = fma(qr0, lk[kk][2 * j], fma(qr1, lk[kk][2 * j + 1], d));
+                    }
+                    for (int j = 0; j < LA_HD; j++) dp = fma(ldo[qi][j], lv[kk][j], dp);
+                } else {
+                    for (int j = 0; j < LA_HD; j++) { d = fma(lq[qi][j], lk[kk][j], d); dp = fma(ldo[qi][j], lv[kk][j], dp); }
+                }
+            }
+            lds[qi][kk] = valid ? exp(d * scale - rl) * (dp - rd) : 0.0f;
         }
         barrier(CLK_LOCAL_MEM_FENCE);
-        for (int kk = 0; kk < 32; kk++) {
-            float ds = lds[qi][kk];
-            for (int u = 0; u < LA_J; u++) acc[u] = fma(ds, lk[kk][l + 16 * u], acc[u]);
+        if (is_rel && t < T) {
+            for (int kk = 0; kk < 32; kk++) {
+                float ds = lds[qi][kk];
+                if (ds == 0.0f) continue;
+                int dist = t - (s0 + kk);
+                __global const float* ct = cos_tab + dist * half_d;
+                __global const float* st = sin_tab + dist * half_d;
+                for (int u = 0; u < LA_J; u++) {
+                    int dim = l + 16 * u;
+                    int p = dim >> 1;
+                    float c = ct[p], sn = st[p];
+                    float k0 = lk[kk][2 * p], k1 = lk[kk][2 * p + 1];
+                    float rk = (dim & 1) ? (-k0 * sn + k1 * c) : (k0 * c + k1 * sn);
+                    acc[u] = fma(ds, rk, acc[u]);
+                }
+            }
+        } else {
+            for (int kk = 0; kk < 32; kk++) {
+                float ds = lds[qi][kk];
+                for (int u = 0; u < LA_J; u++) acc[u] = fma(ds, lk[kk][l + 16 * u], acc[u]);
+            }
         }
     }
     if (t < T)
         for (int u = 0; u < LA_J; u++) dq[(base + t) * D + h * LA_HD + l + 16 * u] = acc[u] * scale;
 }
 
-// 16 keys per group: dv_s = sum_t P_ts dO_t (into the v third of dqkv), dk_s = scale * sum_t dS_ts q_t.
+// 16 keys per group: dv_s = sum_t P_ts dO_t (into the v third of dqkv), dk_s = scale * sum_t dS_ts R(dist) q_t.
 __kernel void la_bwd_dkv(__global const float* qh, __global const float* kh, __global const float* qkv,
+                         __global const float* cos_tab, __global const float* sin_tab, int is_rel,
                          __global const float* dO, __global const float* lse, __global const float* Dt,
                          __global float* dk, __global float* dqkv, int T, int H, int W) {
     __local float lk[16][LA_HD + 1];
@@ -1096,6 +1153,7 @@ __kernel void la_bwd_dkv(__global const float* qh, __global const float* kh, __g
     int g = get_group_id(0), kb = g % nkb, bh = g / nkb, b = bh / H, h = bh - b * H;
     int tid = get_local_id(0), ki = tid >> 4, l = tid & 15;
     int D = H * LA_HD, k0 = kb * 16, s = k0 + ki;
+    int half_d = LA_HD >> 1;
     long base = (long)b * T;
     float scale = 1.0f / sqrt((float)LA_HD);
     for (int i = tid; i < 16 * LA_HD; i += 256) {
@@ -1125,19 +1183,54 @@ __kernel void la_bwd_dkv(__global const float* qh, __global const float* kh, __g
         barrier(CLK_LOCAL_MEM_FENCE);
         for (int qq = l; qq < 32; qq += 16) {
             int t = t0 + qq;
-            float d = 0.0f, dp = 0.0f;
-            for (int j = 0; j < LA_HD; j++) { d = fma(lq[qq][j], lk[ki][j], d); dp = fma(ldo[qq][j], lv[ki][j], dp); }
             int ok = s < T && t <= t_hi && t >= s && t < s + W;
+            float d = 0.0f, dp = 0.0f;
+            if (ok) {
+                if (is_rel) {
+                    int dist = t - s;
+                    __global const float* ct = cos_tab + dist * half_d;
+                    __global const float* st = sin_tab + dist * half_d;
+                    for (int j = 0; j < half_d; j++) {
+                        float q0v = lq[qq][2 * j], q1v = lq[qq][2 * j + 1];
+                        float c = ct[j], sn = st[j];
+                        float qr0 = q0v * c - q1v * sn;
+                        float qr1 = q0v * sn + q1v * c;
+                        d = fma(qr0, lk[ki][2 * j], fma(qr1, lk[ki][2 * j + 1], d));
+                    }
+                    for (int j = 0; j < LA_HD; j++) dp = fma(ldo[qq][j], lv[ki][j], dp);
+                } else {
+                    for (int j = 0; j < LA_HD; j++) { d = fma(lq[qq][j], lk[ki][j], d); dp = fma(ldo[qq][j], lv[ki][j], dp); }
+                }
+            }
             float p = ok ? exp(d * scale - ll[qq]) : 0.0f;
             lp[ki][qq] = p;
             lds[ki][qq] = p * (dp - ld[qq]);
         }
         barrier(CLK_LOCAL_MEM_FENCE);
-        for (int qq = 0; qq < 32; qq++) {
-            float p = lp[ki][qq], ds = lds[ki][qq];
-            for (int u = 0; u < LA_J; u++) {
-                av[u] = fma(p, ldo[qq][l + 16 * u], av[u]);
-                ak[u] = fma(ds, lq[qq][l + 16 * u], ak[u]);
+        if (is_rel && s < T) {
+            for (int qq = 0; qq < 32; qq++) {
+                float p = lp[ki][qq], ds = lds[ki][qq];
+                if (p == 0.0f && ds == 0.0f) continue;
+                int dist = (t0 + qq) - s;
+                __global const float* ct = cos_tab + dist * half_d;
+                __global const float* st = sin_tab + dist * half_d;
+                for (int u = 0; u < LA_J; u++) {
+                    int dim = l + 16 * u;
+                    int pr = dim >> 1;
+                    float c = ct[pr], sn = st[pr];
+                    float q0v = lq[qq][2 * pr], q1v = lq[qq][2 * pr + 1];
+                    float rq = (dim & 1) ? (q0v * sn + q1v * c) : (q0v * c - q1v * sn);
+                    av[u] = fma(p, ldo[qq][dim], av[u]);
+                    ak[u] = fma(ds, rq, ak[u]);
+                }
+            }
+        } else {
+            for (int qq = 0; qq < 32; qq++) {
+                float p = lp[ki][qq], ds = lds[ki][qq];
+                for (int u = 0; u < LA_J; u++) {
+                    av[u] = fma(p, ldo[qq][l + 16 * u], av[u]);
+                    ak[u] = fma(ds, lq[qq][l + 16 * u], ak[u]);
+                }
             }
         }
     }

@@ -65,6 +65,7 @@ struct Param {
     len: usize,
     wd: f32,
     save: Save,
+    trainable: bool,
 }
 
 struct RgAct {
@@ -130,8 +131,12 @@ pub struct GpuHybridTrainer<'a> {
     pub expert_balance: f32,
     /// Host copy of every MoE layer's routing bias (empty for dense layers).
     exp_bias: Vec<Vec<f32>>,
-    /// Large GEMMs run on the tensor cores (BF16 operands, FP32 sums); see 	ensor_cores.
+    /// Large GEMMs run on the tensor cores (BF16 operands, FP32 sums); see tensor_cores.
     tc: bool,
+    /// Relative RoPE tables for sliding-window attention (`pos_mode == 0`).
+    cos_tab: ClMem,
+    sin_tab: ClMem,
+    is_rel: bool,
     /// When set (`ARCHIPIELAGO_PROFILE=1`), every launch is synchronized and timed per kernel.
     profile: Option<std::cell::RefCell<HashMap<&'static str, (f64, usize)>>>,
     rt: ClRuntime,
@@ -181,8 +186,8 @@ impl<'a> GpuHybridTrainer<'a> {
         if cart.header.quant_mode > 1 {
             return Err("quant_mode must be INT8 or Q4_0".into());
         }
-        if c.layer_types.contains(&2) && (c.pos_mode != 1 || c.d_model % c.attn_heads.max(1) != 0 || !matches!(c.d_model / c.attn_heads.max(1), 16 | 32 | 48 | 64)) {
-            return Err("sliding-window attention needs pos_mode 1 and head_dim 16, 32, 48 or 64".into());
+        if c.layer_types.contains(&2) && (c.pos_mode > 1 || c.d_model % c.attn_heads.max(1) != 0 || !matches!(c.d_model / c.attn_heads.max(1), 16 | 32 | 48 | 64)) {
+            return Err("sliding-window attention needs pos_mode 0 or 1 and head_dim 16, 32, 48 or 64".into());
         }
         if c.layer_types.iter().zip(&c.local_windows).any(|(&t, &w)| t == 2 && !(1..=512).contains(&w)) {
             return Err("sliding windows must be 1..=512".into());
@@ -267,11 +272,26 @@ impl<'a> GpuHybridTrainer<'a> {
         let f4 = |x: usize| x * 4;
 
         let mut params: Vec<Param> = Vec::new();
+        let dummy = rt.zeros(4)?;
+        let freeze_large = std::env::var("ARCHIPIELAGO_FREEZE_EXPERTS").map_or(false, |v| v == "1")
+            || Self::vram_estimate(cart, b, t) > (rt.info.vram_mib as usize * (1 << 20)) * 85 / 100;
+        let is_frozen = |name: &str| -> bool {
+            if !freeze_large {
+                return false;
+            }
+            name == "emb" || name == "head" || name.ends_with(".w_up") || name.ends_with(".w_dn")
+        };
         let mut add = |rt: &mut ClRuntime, name: String, data: Vec<f32>, wd: f32, save: Save| -> Result<usize, String> {
             let len = data.len();
+            let trainable = !is_frozen(&name);
             let w = rt.zeros(f4(len))?;
             rt.write(w, true, &data);
-            let p = Param { w, g: rt.zeros(f4(len))?, m: rt.zeros(f4(len))?, v: rt.zeros(f4(len))?, name, len, wd, save };
+            let (g, m, v) = if trainable {
+                (rt.zeros(f4(len))?, rt.zeros(f4(len))?, rt.zeros(f4(len))?)
+            } else {
+                (dummy, dummy, dummy)
+            };
+            let p = Param { w, g, m, v, name, len, wd, save, trainable };
             params.push(p);
             Ok(params.len() - 1)
         };
@@ -380,10 +400,25 @@ impl<'a> GpuHybridTrainer<'a> {
         let xs = (0..=l).map(|_| rt.zeros(f4(n * d))).collect::<Result<Vec<_>, _>>()?;
         let by_name = params.iter().enumerate().map(|(i, p)| (p.name.clone(), i)).collect();
         let nv = rt.info.vendor.contains("NVIDIA");
+        let is_rel = c.pos_mode == 0;
+        let max_w = c.local_windows.iter().copied().max().unwrap_or(1).max(t);
+        let half_la = (la_hd / 2).max(1);
+        let mut cos_v = vec![0.0f32; max_w * half_la];
+        let mut sin_v = vec![0.0f32; max_w * half_la];
+        for dist in 0..max_w {
+            for j in 0..half_la {
+                let ang = (dist as f32) * 10_000.0f32.powf(-(2.0 * j as f32) / (la_hd as f32));
+                cos_v[dist * half_la + j] = ang.cos();
+                sin_v[dist * half_la + j] = ang.sin();
+            }
+        }
+        let cos_tab = rt.upload_f32(&cos_v)?;
+        let sin_tab = rt.upload_f32(&sin_v)?;
         let mut tr = Self {
             cart, device_name, batch_size: b, seq_len: t, max_grad_norm: 1.0, last_grad_norm: 0.0, freeze_routing: false,
             expert_balance: 0.0,
             tc: false,
+            cos_tab, sin_tab, is_rel,
             exp_bias: (0..l).map(|i| if ne > 0 { cart.tensor_f32(&format!("L{i}.exp_bias")).map(|s| s.to_vec()) } else { Ok(Vec::new()) }).collect::<Result<_, _>>()?,
             profile: std::env::var("ARCHIPIELAGO_PROFILE").ok().filter(|v| v == "1").map(|_| Default::default()),
             zf: rt.zeros(f4(n * d))?, rf: rt.zeros(f4(n))?, logits: rt.zeros(f4(n * v))?, losses: rt.zeros(f4(n))?,
@@ -458,7 +493,7 @@ impl<'a> GpuHybridTrainer<'a> {
     }
 
     pub fn trainable_params(&self) -> usize {
-        self.params.iter().map(|p| p.len).sum()
+        self.params.iter().filter(|p| p.trainable).map(|p| p.len).sum()
     }
 
     // ---------------------------------------------------------------- launch helpers
@@ -766,7 +801,7 @@ impl<'a> GpuHybridTrainer<'a> {
                 self.lin(z1, self.p(a.qkv).w, a.qkvb, n, 3 * d, d, false);
                 self.run(k.headnorm_fwd, &[&a.qkvb, &(3 * d), &0usize, &self.p(a.qn_w).w, &a.qh, &a.rq, &h, &hd], n * h * 64, 64);
                 self.run(k.headnorm_fwd, &[&a.qkvb, &(3 * d), &d, &self.p(a.kn_w).w, &a.kh, &a.rk, &h, &hd], n * h * 64, 64);
-                self.run(k.la_fwd, &[&a.qh, &a.kh, &a.qkvb, &a.o, &a.lse, &t, &h, &a.window], b * h * t.div_ceil(16) * 256, 256);
+                self.run(k.la_fwd, &[&a.qh, &a.kh, &a.qkvb, &self.cos_tab, &self.sin_tab, &self.is_rel, &a.o, &a.lse, &t, &h, &a.window], b * h * t.div_ceil(16) * 256, 256);
                 self.lin(a.o, self.p(a.out).w, self.s.proj, n, d, d, false);
             }
         }
@@ -782,7 +817,9 @@ impl<'a> GpuHybridTrainer<'a> {
         let s = &self.s;
         let xl = self.xs[c.n_layers];
         let (head, norm_w) = (self.p(self.head), self.p(self.norm_w));
-        self.lin_dw(self.logits, self.zf, head.g, n, v, d);
+        if head.trainable {
+            self.lin_dw(self.logits, self.zf, head.g, n, v, d);
+        }
         self.lin_dx(self.logits, head.w, s.dz, n, v, d, false);
         self.rmsnorm_bwd(s.dz, xl, norm_w, self.rf, s.dx, n, d, false);
 
@@ -801,13 +838,17 @@ impl<'a> GpuHybridTrainer<'a> {
                 self.run(k.moe_bwd_out, &[&s.dx, &mo.yg, &mo.pos, &mo.prob, &s.dyg, &s.gprob, &d], n * 64, 64);
                 for e in 0..ne {
                     let (o, cnt) = (offs[e], offs[e + 1] - offs[e]);
-                    self.gemm(k.gemm_tn, s.dyg, mo.mg, wdn.g, d, h_ex, cnt, true, (o * d, o * h_ex, e * d * h_ex));
+                    if wdn.trainable {
+                        self.gemm(k.gemm_tn, s.dyg, mo.mg, wdn.g, d, h_ex, cnt, true, (o * d, o * h_ex, e * d * h_ex));
+                    }
                     self.gemm(k.gemm_nn, s.dyg, wdn.w, s.dmg, cnt, h_ex, d, false, (o * d, e * d * h_ex, o * h_ex));
                 }
                 self.run(k.swiglu_bwd, &[&s.dmg, &mo.ug, &s.dug, &(2 * n), &h_ex], 2 * n * h_ex, 256);
                 for e in 0..ne {
                     let (o, cnt) = (offs[e], offs[e + 1] - offs[e]);
-                    self.gemm(k.gemm_tn, s.dug, mo.xg, wu.g, 2 * h_ex, d, cnt, true, (o * 2 * h_ex, o * d, e * 2 * h_ex * d));
+                    if wu.trainable {
+                        self.gemm(k.gemm_tn, s.dug, mo.xg, wu.g, 2 * h_ex, d, cnt, true, (o * 2 * h_ex, o * d, e * 2 * h_ex * d));
+                    }
                     self.gemm(k.gemm_nn, s.dug, wu.w, s.dxg, cnt, d, 2 * h_ex, false, (o * 2 * h_ex, e * 2 * h_ex * d, o * d));
                 }
                 self.run(k.moe_gather_bwd, &[&s.dxg, &mo.pos, &s.dz, &n, &d], n * d, 256);
@@ -821,7 +862,9 @@ impl<'a> GpuHybridTrainer<'a> {
             self.rmsnorm_bwd(s.dz, self.xs[i], self.p(ly.m_norm), ly.r1, s.dx, n, d, true);
         }
         let emb = self.p(self.emb);
-        self.run(k.emb_bwd, &[&s.dx, &self.toks_in, &emb.g, &n, &d], d * 64, 64);
+        if emb.trainable {
+            self.run(k.emb_bwd, &[&s.dx, &self.toks_in, &emb.g, &n, &d], d * 64, 64);
+        }
     }
 
     /// Takes d(x_mid) in `s.dx`, accumulates the mixer's weight grads and writes d(z1) to `s.dz`.
@@ -889,8 +932,8 @@ impl<'a> GpuHybridTrainer<'a> {
                 self.lin_dw(s.dx, a.o, out.g, n, d, d);
                 self.lin_dx(s.dx, out.w, s.dmix, n, d, d, false);
                 self.run(k.la_bwd_pre, &[&s.dmix, &a.o, &s.s1, &h, &hd], n * h * 64, 64);
-                self.run(k.la_bwd_dq, &[&a.qh, &a.kh, &a.qkvb, &s.dmix, &a.lse, &s.s1, &s.e1, &t, &h, &a.window], b * h * t.div_ceil(16) * 256, 256);
-                self.run(k.la_bwd_dkv, &[&a.qh, &a.kh, &a.qkvb, &s.dmix, &a.lse, &s.s1, &s.e2, &s.da, &t, &h, &a.window], b * h * t.div_ceil(16) * 256, 256);
+                self.run(k.la_bwd_dq, &[&a.qh, &a.kh, &a.qkvb, &self.cos_tab, &self.sin_tab, &self.is_rel, &s.dmix, &a.lse, &s.s1, &s.e1, &t, &h, &a.window], b * h * t.div_ceil(16) * 256, 256);
+                self.run(k.la_bwd_dkv, &[&a.qh, &a.kh, &a.qkvb, &self.cos_tab, &self.sin_tab, &self.is_rel, &s.dmix, &a.lse, &s.s1, &s.e2, &s.da, &t, &h, &a.window], b * h * t.div_ceil(16) * 256, 256);
                 let (qn, kn) = (self.p(a.qn_w), self.p(a.kn_w));
                 let rows = n * h;
                 self.run(k.headnorm_dw, &[&s.e1, &a.qkvb, &(3 * d), &0usize, &a.rq, &qn.g, &rows, &h, &hd], hd * 64, 64);
@@ -907,6 +950,9 @@ impl<'a> GpuHybridTrainer<'a> {
     // ---------------------------------------------------------------- optimizer
     unsafe fn grad_norm(&self) -> f32 {
         for (i, p) in self.params.iter().enumerate() {
+            if !p.trainable {
+                continue;
+            }
             let off = i * 256;
             self.run(self.k.sumsq, &[&p.g, &p.len, &self.s.partial, &off], 256 * 256, 256);
         }
@@ -920,6 +966,9 @@ impl<'a> GpuHybridTrainer<'a> {
         let bc1 = 1.0 / (1.0 - b1.powi(step as i32));
         let bc2 = 1.0 / (1.0 - b2.powi(step as i32));
         for p in &self.params {
+            if !p.trainable {
+                continue;
+            }
             self.run(self.k.adamw, &[&p.w, &p.g, &p.m, &p.v, &p.len, &lr, &b1, &b2, &eps, &p.wd, &bc1, &bc2, &clip], p.len, 256);
         }
     }
@@ -1004,7 +1053,9 @@ impl<'a> GpuHybridTrainer<'a> {
     pub fn zero_grads(&mut self) {
         unsafe {
             for p in &self.params {
-                self.zero(p.g, p.len);
+                if p.trainable {
+                    self.zero(p.g, p.len);
+                }
             }
         }
         self.rt.finish();
@@ -1044,6 +1095,9 @@ impl<'a> GpuHybridTrainer<'a> {
         let qmode = self.cart.header.quant_mode;
         let mut overrides: HashMap<String, Vec<u8>> = HashMap::with_capacity(2 * self.params.len());
         for p in &self.params {
+            if !p.trainable {
+                continue;
+            }
             let mut w = vec![0.0f32; p.len];
             self.rt.read(p.w, &mut w);
             match p.save {
