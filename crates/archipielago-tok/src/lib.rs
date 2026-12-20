@@ -52,10 +52,17 @@ fn read_u32(b: &[u8], pos: &mut usize) -> Result<u32, String> {
     Ok(v)
 }
 
+mod json;
+
 impl BpeTokenizer {
+    /// Loads an embedded tokenizer: the compact TOK1 binary or a HuggingFace `tokenizer.json`
+    /// (ByteLevel BPE), told apart by their first byte. The name is kept for API compatibility.
     pub fn from_tok1_bytes(b: &[u8]) -> Result<Self, String> {
+        if b.iter().find(|c| !c.is_ascii_whitespace()) == Some(&b'{') {
+            return Self::from_hf_json(b);
+        }
         if b.len() < 8 || &b[0..4] != b"TOK1" {
-            return Err("Invalid TOK1 binary tokenizer magic".into());
+            return Err("Invalid tokenizer: neither TOK1 binary nor tokenizer.json".into());
         }
         let mut pos = 4usize;
         let vocab_size = read_u32(b, &mut pos)? as usize;
@@ -104,6 +111,65 @@ impl BpeTokenizer {
         })
     }
 
+    /// Loads a HuggingFace `tokenizer.json` with a ByteLevel BPE model: `model.vocab`, `model.merges`
+    /// (as `"a b"` strings or `["a", "b"]` pairs) and `added_tokens` (all of them become specials).
+    /// Encoding uses the same pre-tokenizer as the TOK1 path.
+    pub fn from_hf_json(b: &[u8]) -> Result<Self, String> {
+        let text = std::str::from_utf8(b).map_err(|_| "tokenizer.json is not UTF-8".to_string())?;
+        let root = json::parse(text)?;
+        let model = root.get("model").ok_or("tokenizer.json: missing model")?;
+        if let Some(t) = model.get("type").and_then(json::Value::as_str) {
+            if t != "BPE" {
+                return Err(format!("tokenizer.json: unsupported model type {t} (BPE only)"));
+            }
+        }
+        let vocab = model.get("vocab").and_then(json::Value::as_obj).ok_or("tokenizer.json: missing model.vocab")?;
+        let added: Vec<(usize, &str)> = root
+            .get("added_tokens")
+            .and_then(json::Value::as_arr)
+            .unwrap_or(&[])
+            .iter()
+            .filter_map(|t| Some((t.get("id")?.as_usize()?, t.get("content")?.as_str()?)))
+            .collect();
+        let mut entries: Vec<(usize, &str)> = Vec::with_capacity(vocab.len() + added.len());
+        for (s, id) in vocab {
+            entries.push((id.as_usize().ok_or("tokenizer.json: bad vocab id")?, s.as_str()));
+        }
+        entries.extend(added.iter().copied());
+        let vocab_size = entries.iter().map(|&(id, _)| id + 1).max().unwrap_or(0);
+        if vocab_size > 1 << 24 {
+            return Err("tokenizer.json: vocab id out of range".into());
+        }
+        let mut id_to_tok = vec![String::new(); vocab_size];
+        let mut tok_to_id = HashMap::with_capacity(vocab_size);
+        for &(id, s) in &entries {
+            id_to_tok[id] = s.to_string();
+            tok_to_id.insert(s.to_string(), id as u32);
+        }
+
+        let merge_list = model.get("merges").and_then(json::Value::as_arr).ok_or("tokenizer.json: missing model.merges")?;
+        let mut merges = HashMap::with_capacity(merge_list.len());
+        for (rank, m) in merge_list.iter().enumerate() {
+            let (a, b) = match m {
+                json::Value::Str(s) => s.split_once(' ').ok_or("tokenizer.json: bad merge")?,
+                json::Value::Arr(p) if p.len() == 2 => (p[0].as_str().ok_or("tokenizer.json: bad merge")?, p[1].as_str().ok_or("tokenizer.json: bad merge")?),
+                _ => return Err("tokenizer.json: bad merge".into()),
+            };
+            if let (Some(&ia), Some(&ib), Some(&im)) = (tok_to_id.get(a), tok_to_id.get(b), tok_to_id.get(&format!("{a}{b}"))) {
+                merges.entry((ia, ib)).or_insert((rank as u32, im));
+            }
+        }
+
+        let mut specials = HashMap::with_capacity(added.len());
+        let mut special_ids = vec![false; vocab_size];
+        for &(id, s) in &added {
+            specials.insert(s.to_string(), id);
+            special_ids[id] = true;
+        }
+        let (byte_to_char, char_to_byte) = build_byte_level_tables();
+        Ok(Self { id_to_tok, tok_to_id, merges, specials, special_ids, byte_to_char, char_to_byte })
+    }
+
     pub fn special_id(&self, token: &str) -> Option<usize> {
         self.specials.get(token).copied()
     }
@@ -115,7 +181,7 @@ impl BpeTokenizer {
     /// Hand-written (no regex dependency). `\p{L}` is approximated by `char::is_alphabetic`,
     /// `\p{N}` by `char::is_numeric` and `\s` by `char::is_whitespace`.
     /// The reference tokenizer also applies Unicode NFC normalization first; this one expects NFC input.
-    fn pretokenize<'a>(&self, text: &'a str) -> Vec<&'a str> {
+    fn pretokenize(text: &str) -> Vec<&str> {
         let cs: Vec<(usize, char)> = text.char_indices().collect();
         let n = cs.len();
         let byte_at = |k: usize| if k < n { cs[k].0 } else { text.len() };
@@ -242,13 +308,20 @@ impl BpeTokenizer {
 
     pub fn encode(&self, text: &str) -> Vec<usize> {
         let mut out = Vec::with_capacity(text.len() / 2 + 8);
-        for chunk in self.pretokenize(text) {
+        for chunk in Self::pretokenize(text) {
             self.bpe_chunk(chunk, &mut out);
         }
         out
     }
 
     pub fn decode(&self, ids: &[usize]) -> String {
+        String::from_utf8_lossy(&self.decode_bytes(ids)).into_owned()
+    }
+
+    /// The raw bytes of `ids` (special tokens skipped). One token can end in the middle of a UTF-8
+    /// character, so streaming callers should feed these to a [`Utf8Stream`] instead of decoding
+    /// token by token.
+    pub fn decode_bytes(&self, ids: &[usize]) -> Vec<u8> {
         let mut raw_bytes: Vec<u8> = Vec::with_capacity(ids.len() * 4);
         for &id in ids {
             if id >= self.id_to_tok.len() || self.special_ids[id] {
@@ -263,7 +336,139 @@ impl BpeTokenizer {
                 }
             }
         }
-        String::from_utf8_lossy(&raw_bytes).into_owned()
+        raw_bytes
+    }
+}
+
+/// Trains a ByteLevel BPE tokenizer on `text` and returns it as a TOK1 binary (loadable with
+/// [`BpeTokenizer::from_tok1_bytes`]). Ids: `specials` first (so `<pad>, <unk>, <bos>, <eos>` puts
+/// BOS/EOS at [`BOS_ID`]/[`EOS_ID`]), then the 256 bytes, then one token per merge until
+/// `vocab_size` (or until no pair occurs twice). Words come from the same pre-tokenizer `encode`
+/// uses; ties between equally frequent pairs go to the lowest ids, so the result is deterministic.
+pub fn train_tok1(text: &str, vocab_size: usize, specials: &[&str]) -> Result<Vec<u8>, String> {
+    let ns = specials.len();
+    if vocab_size < ns + 256 {
+        return Err(format!("vocab_size must be at least {} (specials + 256 bytes)", ns + 256));
+    }
+    let (b2c, _) = build_byte_level_tables();
+    let mut vocab: Vec<String> = specials.iter().map(|s| s.to_string()).collect();
+    vocab.extend((0..256).map(|b| b2c[b].to_string()));
+
+    let mut freq: HashMap<&str, u64> = HashMap::new();
+    for para in text.split_inclusive("\n\n") {
+        for w in BpeTokenizer::pretokenize(para) {
+            *freq.entry(w).or_insert(0) += 1;
+        }
+    }
+    let mut words: Vec<(Vec<u32>, i64)> = freq.into_iter().map(|(w, f)| (w.bytes().map(|b| (ns + b as usize) as u32).collect(), f as i64)).collect();
+    words.sort_unstable();
+    let mut pairs: HashMap<(u32, u32), i64> = HashMap::new();
+    for (w, f) in &words {
+        for p in w.windows(2) {
+            *pairs.entry((p[0], p[1])).or_insert(0) += f;
+        }
+    }
+
+    let mut merges: Vec<(u32, u32, u32)> = Vec::new();
+    while vocab.len() < vocab_size {
+        let best = pairs.iter().max_by(|x, y| x.1.cmp(y.1).then(y.0.cmp(x.0))).map(|(&p, &c)| (p, c));
+        let Some(((a, b), cnt)) = best else { break };
+        if cnt < 2 {
+            break;
+        }
+        let id = vocab.len() as u32;
+        vocab.push(format!("{}{}", vocab[a as usize], vocab[b as usize]));
+        merges.push((a, b, id));
+        for (w, f) in words.iter_mut() {
+            if !w.windows(2).any(|p| p[0] == a && p[1] == b) {
+                continue;
+            }
+            for p in w.windows(2) {
+                *pairs.get_mut(&(p[0], p[1])).unwrap() -= *f;
+            }
+            let mut out = Vec::with_capacity(w.len());
+            let mut i = 0;
+            while i < w.len() {
+                if i + 1 < w.len() && w[i] == a && w[i + 1] == b {
+                    out.push(id);
+                    i += 2;
+                } else {
+                    out.push(w[i]);
+                    i += 1;
+                }
+            }
+            *w = out;
+            for p in w.windows(2) {
+                *pairs.entry((p[0], p[1])).or_insert(0) += *f;
+            }
+        }
+        pairs.retain(|_, c| *c > 0);
+    }
+
+    let mut buf = Vec::with_capacity(vocab.len() * 8 + merges.len() * 12 + 64);
+    buf.extend_from_slice(b"TOK1");
+    buf.extend_from_slice(&(vocab.len() as u32).to_le_bytes());
+    for s in &vocab {
+        buf.extend_from_slice(&(s.len() as u16).to_le_bytes());
+        buf.extend_from_slice(s.as_bytes());
+    }
+    buf.extend_from_slice(&(merges.len() as u32).to_le_bytes());
+    for &(a, b, m) in &merges {
+        for v in [a, b, m] {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    buf.extend_from_slice(&(ns as u32).to_le_bytes());
+    for (i, s) in specials.iter().enumerate() {
+        buf.extend_from_slice(&(i as u32).to_le_bytes());
+        buf.extend_from_slice(&(s.len() as u16).to_le_bytes());
+        buf.extend_from_slice(s.as_bytes());
+    }
+    Ok(buf)
+}
+
+/// Incremental UTF-8 decoder for streamed tokens: holds back an incomplete trailing character until
+/// the bytes that finish it arrive, so a character split across tokens is never printed as U+FFFD.
+#[derive(Default)]
+pub struct Utf8Stream {
+    pending: Vec<u8>,
+}
+
+impl Utf8Stream {
+    /// Appends `bytes` and returns every character they complete (invalid bytes become U+FFFD).
+    pub fn push(&mut self, bytes: &[u8]) -> String {
+        self.pending.extend_from_slice(bytes);
+        let mut out = String::new();
+        loop {
+            match std::str::from_utf8(&self.pending) {
+                Ok(s) => {
+                    out.push_str(s);
+                    self.pending.clear();
+                    return out;
+                }
+                Err(e) => {
+                    let good = e.valid_up_to();
+                    out.push_str(std::str::from_utf8(&self.pending[..good]).unwrap_or_default());
+                    match e.error_len() {
+                        None => {
+                            self.pending.drain(..good);
+                            return out;
+                        }
+                        Some(bad) => {
+                            out.push('\u{FFFD}');
+                            self.pending.drain(..good + bad);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Flushes whatever is still held back (an unfinished character becomes U+FFFD).
+    pub fn finish(&mut self) -> String {
+        let out = String::from_utf8_lossy(&self.pending).into_owned();
+        self.pending.clear();
+        out
     }
 }
 
@@ -339,8 +544,21 @@ mod tests {
     }
 
     #[test]
+    fn trained_tok1_roundtrips_and_compresses() {
+        let text = "El niño comió pan. El niño bebió agua.\n\n¿Cómo estás? Muy bien, gracias. El pan está rico.\n\n".repeat(20);
+        let bytes = train_tok1(&text, 300, &["<pad>", "<unk>", "<bos>", "<eos>"]).unwrap();
+        let tok = BpeTokenizer::from_tok1_bytes(&bytes).unwrap();
+        assert_eq!(tok.special_id("<bos>"), Some(BOS_ID));
+        assert_eq!(tok.special_id("<eos>"), Some(EOS_ID));
+        let ids = tok.encode(&text);
+        assert!(ids.len() * 2 < text.len(), "{} tokens for {} bytes", ids.len(), text.len());
+        assert_eq!(tok.decode(&ids), text);
+        assert_eq!(train_tok1(&text, 300, &["<pad>", "<unk>", "<bos>", "<eos>"]).unwrap(), bytes);
+        assert!(train_tok1(&text, 100, &[]).is_err());
+    }
+
+    #[test]
     fn pretokenize_matches_qwen2_pattern() {
-        let t = synthetic();
         let cases: &[(&str, &[&str])] = &[
             ("Hello, world!", &["Hello", ",", " world", "!"]),
             ("I'm sure you'll say it's fine", &["I", "'m", " sure", " you", "'ll", " say", " it", "'s", " fine"]),
@@ -359,7 +577,7 @@ mod tests {
             ("tab\tsep", &["tab", "\tsep"]),
         ];
         for (text, want) in cases {
-            assert_eq!(&t.pretokenize(text), want, "pretokenize({text:?})");
+            assert_eq!(&BpeTokenizer::pretokenize(text), want, "pretokenize({text:?})");
         }
     }
 
@@ -390,8 +608,55 @@ mod tests {
         assert_eq!(bad, 0);
     }
 
+    /// The synthetic vocabulary as a HuggingFace `tokenizer.json` (escapes, both merge spellings).
+    fn synthetic_hf_json() -> String {
+        let (b2c, _) = build_byte_level_tables();
+        let ch = |b: u8| b2c[b as usize].to_string();
+        let esc = |s: &str| s.chars().map(|c| if c.is_ascii() && !c.is_ascii_control() { c.to_string() } else { format!("\\u{:04x}", c as u32) }).collect::<String>();
+        let raw = [b'a', b'b', b'c', b'd', b'e', b'f', b' ', b'1', b'2', b'\n'];
+        let mut vocab: Vec<String> = raw.iter().enumerate().map(|(i, &b)| format!("\"{}\": {}", esc(&ch(b)), 5 + i)).collect();
+        vocab.push(format!("\"{}{}\": 15", ch(b'd'), ch(b'e')));
+        vocab.push(format!("\"{}{}{}\": 16", ch(b'd'), ch(b'e'), ch(b'f')));
+        let added = ["<pad>", "<unk>", "<bos>", "<eos>", "<fim_prefix>"].iter().enumerate().map(|(i, s)| format!("{{\"id\": {i}, \"content\": \"{s}\", \"special\": true}}")).collect::<Vec<_>>();
+        format!(
+            "{{\"version\": \"1.0\", \"added_tokens\": [{}], \"model\": {{\"type\": \"BPE\", \"vocab\": {{{}}}, \"merges\": [\"{} {}\", [\"{}{}\", \"{}\"]]}}}}",
+            added.join(", "), vocab.join(", "), ch(b'd'), ch(b'e'), ch(b'd'), ch(b'e'), ch(b'f')
+        )
+    }
+
+    #[test]
+    fn hf_json_encodes_like_tok1() {
+        let json = synthetic_hf_json();
+        let (a, b) = (synthetic(), BpeTokenizer::from_tok1_bytes(json.as_bytes()).expect("parse tokenizer.json"));
+        assert_eq!(b.special_id("<fim_prefix>"), Some(4));
+        for text in ["def a 12\n", "fed cab  def\n\n1", "ddeeff"] {
+            assert_eq!(a.encode(text), b.encode(text), "{text:?}");
+            assert_eq!(b.decode(&b.encode(text)), text);
+        }
+        assert!(BpeTokenizer::from_hf_json(b"{\"model\": {\"type\": \"Unigram\"}}").is_err());
+        assert!(BpeTokenizer::from_hf_json(b"{\"model\": ").is_err());
+    }
+
     #[test]
     fn test_tok1_invalid_magic() {
         assert!(BpeTokenizer::from_tok1_bytes(b"NOPE1234").is_err());
+    }
+
+    #[test]
+    fn utf8_stream_joins_characters_split_across_tokens() {
+        let text = "ñ日😀a";
+        let bytes = text.as_bytes();
+        let mut st = Utf8Stream::default();
+        let mut out = String::new();
+        for b in bytes {
+            let piece = st.push(std::slice::from_ref(b));
+            assert!(!piece.contains('\u{FFFD}'));
+            out.push_str(&piece);
+        }
+        out.push_str(&st.finish());
+        assert_eq!(out, text);
+        // invalid bytes still surface, and an unfinished tail is flushed by finish()
+        assert_eq!(st.push(&[b'x', 0xFF, b'y', 0xE6, 0x97]), "x\u{FFFD}y");
+        assert_eq!(st.finish(), "\u{FFFD}");
     }
 }

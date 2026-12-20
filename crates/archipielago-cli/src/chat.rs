@@ -20,14 +20,6 @@ impl Prompt {
         id == self.eos || id == self.eot
     }
 
-    pub fn finish_reason(&self, out: &[usize]) -> &'static str {
-        let stopped = out.last().is_some_and(|&id| self.is_stop(id));
-        if out.len() >= self.max_tokens && !stopped {
-            "length"
-        } else {
-            "stop"
-        }
-    }
 }
 
 /// Positions a GQA cartridge can hold before its cache overflows. `None` for other architectures.
@@ -71,6 +63,9 @@ pub fn build(
             }
         }
         None => {
+            if is_chat && parse_messages(body).is_empty() {
+                return Err("\"messages\" must hold at least one message".into());
+            }
             let mut ids = vec![BOS_ID];
             ids.extend(tok.encode(&text()));
             (ids, EOS_ID, EOS_ID)
@@ -154,6 +149,37 @@ fn json_str(body: &str, key: &str) -> Option<String> {
         return None;
     }
     read_string(body, body.len() - rest.len()).map(|(s, _)| s)
+}
+
+/// The request's `"stop"` sequences: a single string or an array of strings (empty ones dropped).
+pub fn stop_strings(body: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let Some(at) = body.find("\"stop\"") else { return out };
+    let rest = body[at + 6..].trim_start();
+    let Some(rest) = rest.strip_prefix(':').map(str::trim_start) else { return out };
+    let mut i = body.len() - rest.len();
+    if rest.starts_with('[') {
+        i += 1;
+        loop {
+            let tail = body[i..].trim_start();
+            i = body.len() - tail.len();
+            match tail.as_bytes().first() {
+                Some(b'"') => match read_string(body, i) {
+                    Some((s, next)) => {
+                        out.push(s);
+                        i = next;
+                    }
+                    None => break,
+                },
+                Some(b',') => i += 1,
+                _ => break,
+            }
+        }
+    } else if rest.starts_with('"') {
+        out.extend(read_string(body, i).map(|(s, _)| s));
+    }
+    out.retain(|s| !s.is_empty());
+    out
 }
 
 fn last_content(body: &str) -> Option<String> {
@@ -257,11 +283,17 @@ mod tests {
     }
 
     #[test]
-    fn reports_why_generation_ended_and_limits_only_gqa() {
+    fn reads_stop_as_string_or_array() {
+        assert_eq!(stop_strings(r#"{"stop":"\n\n"}"#), vec!["\n\n".to_string()]);
+        assert_eq!(stop_strings(r#"{"stop" : ["END", "", "a\"b"], "x":1}"#), vec!["END".to_string(), "a\"b".to_string()]);
+        assert!(stop_strings(r#"{"stop":null}"#).is_empty());
+        assert!(stop_strings(r#"{"prompt":"hi"}"#).is_empty());
+    }
+
+    #[test]
+    fn stops_on_both_end_markers_and_limits_only_gqa() {
         let prompt = Prompt { ids: vec![1], max_tokens: 2, eos: 9, eot: 8 };
-        assert_eq!(prompt.finish_reason(&[4, 5]), "length");
-        assert_eq!(prompt.finish_reason(&[4]), "stop");
-        assert_eq!(prompt.finish_reason(&[4, 8]), "stop");
+        assert!(prompt.is_stop(9) && prompt.is_stop(8) && !prompt.is_stop(4));
         assert_eq!(context_limit(true, &[4096, 4096], 2048), Some(2048));
         assert_eq!(context_limit(false, &[16], 2048), None);
     }

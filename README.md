@@ -22,19 +22,22 @@ cargo build --release --offline
 
 ```bash
 # Interactive offline coding chat (CPU)
-archipielago run models/model_60m_int8.dwc
+archipielago run models/CALF_1_1_50M_SFT_int8.dwc
 
 # Instant code completion (CPU)
-archipielago run models/model_60m_int8.dwc "def is_prime(n):\n"
+archipielago run models/CALF_1_1_50M_SFT_int8.dwc "def is_prime(n):\n"
 
 # Run 100% resident on your GPU (NVIDIA, AMD Radeon, or Intel Arc/UHD)
-archipielago run models/model_60m_int8.dwc "def is_prime(n):\n" --gpu
+archipielago run models/CALF_1_1_50M_SFT_int8.dwc "def is_prime(n):\n" --gpu
 
 # Start a headless OpenAI-compatible API server on http://127.0.0.1:8080
-archipielago serve models/model_60m_int8.dwc [--gpu]
+archipielago serve models/CALF_1_1_50M_SFT_int8.dwc [--gpu]
 
 # Fine-tune on-device (pure Rust LoRA + AdamW + AVX2/FMA SIMD, outputs standalone .dwc)
-archipielago train models/model_60m_int8.dwc --data corpus.txt --out models/tuned.dwc --steps 50
+archipielago train models/CALF_1_1_50M_SFT_int8.dwc --data corpus.txt --out models/tuned.dwc --steps 50
+
+# Full-parameter training on the GPU (RG-LRU / DeltaNet / sliding-window / MoE, exact backprop through time)
+archipielago train models/CALF_1_1_50M_SFT_int8.dwc --data corpus.txt --out models/tuned.dwc --steps 500 --device gpu
 ```
 
 ### 3. Check your hardware & benchmark
@@ -44,8 +47,8 @@ archipielago train models/model_60m_int8.dwc --data corpus.txt --out models/tune
 archipielago devices
 
 # Benchmark CPU or GPU
-archipielago bench models/model_60m_int8.dwc
-archipielago bench models/model_60m_int8.dwc --gpu
+archipielago bench models/CALF_1_1_50M_SFT_int8.dwc
+archipielago bench models/CALF_1_1_50M_SFT_int8.dwc --gpu
 ```
 
 ### 4. Pack any HuggingFace GQA model (`Qwen2.5` / `Llama`) into `.dwc`
@@ -76,9 +79,9 @@ Measured apples-to-apples on the exact same laptop (`NVIDIA RTX 3050 Ti 4 GB` + 
 | Crate | Role |
 | :--- | :--- |
 | `archipielago-format` | 64-byte aligned `DWC1 v2` binary cartridge loader (**zero-copy OS `mmap`**, `<0.5 ms` load) and native `INT8`/`Q4_0` cartridge writer |
-| `archipielago-hal` | Vendor-neutral HAL: `AVX2+FMA` (`2×4` INT8 GEMM, `1×4` Q4_0 GEMM, `4-row` prefetched GEMV, SIMD RMSNorm/AXPY), `ARM64 NEON`, portable scalar, lock-free `SpinPool`, and OpenCL GPU discovery |
-| `archipielago-tok` | Native `TOK1` ByteLevel BPE tokenizer (arbitrary vocab size incl. `151K` Qwen2.5, zero Python) |
-| `archipielago-core` | GQA Transformer (`Qwen2.5`/`Llama`) engine (CPU + **Fused Full-GPU Resident OpenCL** with `4-row shared-x` kernels and 0 PCIe sync between layers) + **Native On-Device LoRA + AdamW Trainer** (AVX2+FMA multi-threaded backward), cloneable state snapshots, sampling, streaming, and volatile zeroize on `Drop` |
+| `archipielago-hal` | Vendor-neutral HAL: `ComputeBackend` trait; `cpu` (row-parallel GEMV/GEMM dispatch, `ARM64 NEON`, portable scalar), `x86` (`AVX2+FMA` kernels: `2×4` INT8 GEMM, `1×4`/`1×8` Q4_0 GEMM, L1-tiled SGEMM, Q8_0 activation GEMV), `pool` (lock-free `SpinPool`), `cl` (dynamically loaded OpenCL runtime shared by all GPU code) and `opencl` (hybrid CPU+GPU backend) |
+| `archipielago-tok` | Native ByteLevel BPE tokenizer: compact `TOK1` binary or embedded HuggingFace `tokenizer.json` (arbitrary vocab size incl. `151K` Qwen2.5, zero Python) |
+| `archipielago-core` | `engine` (CPU decode + chunked GEMM prefill for RG-LRU / DeltaNet / sliding-window / GQA layers with MoE), `gpu_engine` (fused full-GPU resident OpenCL engine, kernels in `kernels/resident.cl`), `trainer` (native on-device LoRA + AdamW, reuses the engine's mixer blocks), `gpu_hybrid_trainer` (full-parameter OpenCL training of hybrid cartridges, kernels in `kernels/train_hybrid.cl`), `state` (cloneable sessions, volatile zeroize on `Drop`), `sampler`, `math` |
 | `archipielago-ffi` | C-ABI library (`include/archipielago.h`) with `arch_complete_stream` callback for Flutter, Swift, Kotlin, and C++ |
 | `archipielago-cli` | Standalone `<1 MiB` headless CLI + OpenAI-compatible HTTP/SSE server (`run`, `train`, `serve`, `bench`, `devices`, `fim`, `info`) |
 
@@ -86,14 +89,14 @@ Measured apples-to-apples on the exact same laptop (`NVIDIA RTX 3050 Ti 4 GB` + 
 
 ```bash
 # Fill-in-the-Middle (FIM)
-archipielago fim models/model_60m_int8.dwc --prefix "def is_palindrome(s):\n" --suffix "\n" --gpu
+archipielago fim models/CALF_1_1_50M_SFT_int8.dwc --prefix "def is_palindrome(s):\n" --suffix "\n" --gpu
 
 # Select a specific GPU (e.g. integrated Intel/AMD GPU #1)
-archipielago bench models/model_60m_int8.dwc --device gpu:1
+archipielago bench models/CALF_1_1_50M_SFT_int8.dwc --device gpu:1
 
 # Sampling controls & server port
-archipielago run models/model_60m_int8.dwc "def sort_list(a):\n" --temp 0.2 --rep-penalty 1.1 --max-new 64
-archipielago serve models/model_60m_int8.dwc --port 8080 --threads 6
+archipielago run models/CALF_1_1_50M_SFT_int8.dwc "def sort_list(a):\n" --temp 0.2 --rep-penalty 1.1 --max-new 64
+archipielago serve models/CALF_1_1_50M_SFT_int8.dwc --port 8080 --threads 6
 ```
 
 ## License

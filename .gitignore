@@ -8,6 +8,9 @@ models/*.pt
 models/*.safetensors
 models/*.bin
 
+# Downloaded training corpora
+/data/
+
 # Python cache & local virtualenvs
 __pycache__/
 *.py[cod]
