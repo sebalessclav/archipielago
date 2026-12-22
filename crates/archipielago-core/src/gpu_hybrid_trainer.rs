@@ -547,6 +547,9 @@ impl<'a> GpuHybridTrainer<'a> {
                 k if k == self.k.gemm_nn => (if self.tc { self.k.gemm_nn_tc } else { self.k.gemm_nn_big }, kk, n),
                 _ => (if self.tc { self.k.gemm_tn_tc } else { self.k.gemm_tn_big }, m, n),
             };
+            if m == 0 || n == 0 || kk == 0 {
+                return;
+            }
             let (va, vb) = ((off.0 | lda) % 4 == 0, (off.1 | ldb) % 4 == 0);
             // Too few tiles for a long K: slice K too (bounded by the partial-product buffer).
             let tiles = m.div_ceil(128) * n.div_ceil(128);
