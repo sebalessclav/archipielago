@@ -7,7 +7,7 @@
 use crate::cpu::{compute_gemm_rows, compute_gemv_rows};
 use crate::QuantMode;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
 /// One quantized projection, passed to workers as raw addresses.
@@ -71,6 +71,9 @@ struct CachePadded<T>(T);
 struct PoolShared {
     claim: CachePadded<AtomicU64>,
     rows_done: CachePadded<AtomicUsize>,
+    parked: CachePadded<AtomicUsize>,
+    sleep_mu: Mutex<()>,
+    wake_cv: Condvar,
     shutdown: AtomicBool,
     total_th: usize,
     // Safety: written by the main thread only while no rows of the previous job are outstanding,
@@ -114,6 +117,9 @@ impl PersistentPool {
         let shared = Arc::new(PoolShared {
             claim: CachePadded(AtomicU64::new(0)),
             rows_done: CachePadded(AtomicUsize::new(0)),
+            parked: CachePadded(AtomicUsize::new(0)),
+            sleep_mu: Mutex::new(()),
+            wake_cv: Condvar::new(),
             shutdown: AtomicBool::new(false),
             total_th: n_workers + 1,
             job: std::cell::UnsafeCell::new(JobDesc::tasks(0, 0)),
@@ -124,8 +130,10 @@ impl PersistentPool {
                 thread::spawn(move || {
                     let mut last_gen = 0u64;
                     loop {
-                        // Brief spin-wait (ultra-low latency <2us) then yield
+                        // Fast spin for active token-by-token generation, then yield briefly,
+                        // and finally park on the Condvar so idle servers use ~0% CPU.
                         let mut spins = 0u32;
+                        let mut yields = 0u32;
                         let gen = loop {
                             let g = unpack(sh.claim.0.load(Ordering::Acquire)).0;
                             if g != last_gen {
@@ -137,8 +145,27 @@ impl PersistentPool {
                             if spins < 2048 {
                                 std::hint::spin_loop();
                                 spins += 1;
-                            } else {
+                            } else if yields < 64 {
                                 thread::yield_now();
+                                yields += 1;
+                            } else {
+                                let guard = sh.sleep_mu.lock().unwrap_or_else(|e| e.into_inner());
+                                sh.parked.0.fetch_add(1, Ordering::SeqCst);
+                                // Re-check after marking parked so we never miss a wakeup.
+                                let g2 = unpack(sh.claim.0.load(Ordering::SeqCst)).0;
+                                if g2 != last_gen {
+                                    sh.parked.0.fetch_sub(1, Ordering::Relaxed);
+                                    drop(guard);
+                                    break g2;
+                                }
+                                if sh.shutdown.load(Ordering::SeqCst) {
+                                    sh.parked.0.fetch_sub(1, Ordering::Relaxed);
+                                    return;
+                                }
+                                let _guard = sh.wake_cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+                                sh.parked.0.fetch_sub(1, Ordering::Relaxed);
+                                spins = 0;
+                                yields = 0;
                             }
                         };
                         last_gen = gen;
@@ -163,7 +190,11 @@ impl PersistentPool {
         unsafe { *sh.job.get() = jd };
         sh.rows_done.0.store(0, Ordering::Relaxed);
         let gen = (unpack(sh.claim.0.load(Ordering::Relaxed)).0 + 1) & 0xFFFF;
-        sh.claim.0.store(pack(gen, kind, m, 0), Ordering::Release);
+        sh.claim.0.store(pack(gen, kind, m, 0), Ordering::SeqCst);
+        if sh.parked.0.load(Ordering::SeqCst) > 0 {
+            let _guard = sh.sleep_mu.lock().unwrap_or_else(|e| e.into_inner());
+            sh.wake_cv.notify_all();
+        }
         sh.run_claims(gen);
         while sh.rows_done.0.load(Ordering::Acquire) < m {
             std::hint::spin_loop();
@@ -187,7 +218,11 @@ impl JobDesc {
 
 impl Drop for PersistentPool {
     fn drop(&mut self) {
-        self.shared.shutdown.store(true, Ordering::Release);
+        self.shared.shutdown.store(true, Ordering::SeqCst);
+        {
+            let _guard = self.shared.sleep_mu.lock().unwrap_or_else(|e| e.into_inner());
+            self.shared.wake_cv.notify_all();
+        }
         for h in self.handles.drain(..) {
             let _ = h.join();
         }
