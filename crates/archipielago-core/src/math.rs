@@ -438,3 +438,86 @@ pub(crate) fn axpy_f32_f16(y: &mut [f32], v: &[u16], alpha: f32) {
         y[j] += alpha * f16_to_f32(v[j]);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn f16_roundtrip_preserves_common_values() {
+        for &x in &[0.0f32, 1.0, -1.0, 0.5, -2.5, 12.25, 1024.0, -65504.0] {
+            let h = f32_to_f16(x);
+            let y = f16_to_f32(h);
+            assert!((x - y).abs() <= 1e-2, "f16 roundtrip mismatch for {x}: got {y}");
+        }
+    }
+
+    #[test]
+    fn softmax_scalar_sums_to_one_and_is_shift_invariant() {
+        let mut a = [1.0f32, 2.0, 3.0, -1.0];
+        let mut b = [101.0f32, 102.0, 103.0, 99.0];
+        softmax_scalar(&mut a, 3.0);
+        softmax_scalar(&mut b, 103.0);
+        let sum_a: f32 = a.iter().sum();
+        assert!((sum_a - 1.0).abs() < 1e-5, "sum={sum_a}");
+        for i in 0..a.len() {
+            assert!((a[i] - b[i]).abs() < 1e-5, "shift mismatch at {i}: {} vs {}", a[i], b[i]);
+        }
+    }
+
+    #[test]
+    fn dot_and_axpy_f16_match_f32_reference() {
+        let q: Vec<f32> = (0..32).map(|i| (i as f32 - 16.0) * 0.125).collect();
+        let k_f32: Vec<f32> = (0..32).map(|i| ((i % 7) as f32 - 3.0) * 0.25).collect();
+        let k_f16: Vec<u16> = k_f32.iter().map(|&v| f32_to_f16(v)).collect();
+
+        let expected_dot: f32 = q.iter().zip(&k_f32).map(|(a, b)| a * b).sum();
+        let got_dot = dot_f32_f16(&q, &k_f16);
+        assert!((expected_dot - got_dot).abs() < 1e-3, "dot {expected_dot} vs {got_dot}");
+
+        let mut y = vec![1.0f32; 32];
+        axpy_f32_f16(&mut y, &k_f16, 0.5);
+        for i in 0..32 {
+            let exp = 1.0 + 0.5 * k_f32[i];
+            assert!((y[i] - exp).abs() < 1e-3, "axpy[{i}] {} vs {exp}", y[i]);
+        }
+    }
+
+    #[test]
+    fn rope_tables_unit_norm_and_theta_modes() {
+        let mut cfg = ModelConfig {
+            vocab_size: 256,
+            d_model: 64,
+            n_layers: 1,
+            attn_heads: 4,
+            delta_heads: 4,
+            delta_head_dim: 16,
+            num_experts: 0,
+            top_k: 0,
+            h_shared: 128,
+            h_expert: 0,
+            pos_mode: 0,
+            rglru_m: 1,
+            rglru_r: 1,
+            layer_types: vec![3],
+            local_windows: vec![32],
+        };
+        let (cos0, sin0, w0) = rope_tables(&cfg);
+        assert_eq!(w0, 32);
+        let half = 8;
+        // dist == 0 -> cos == 1, sin == 0
+        for j in 0..half {
+            assert!((cos0[j] - 1.0).abs() < 1e-6);
+            assert!(sin0[j].abs() < 1e-6);
+        }
+        // Unit norm everywhere
+        for idx in 0..(w0 * half) {
+            let norm = cos0[idx] * cos0[idx] + sin0[idx] * sin0[idx];
+            assert!((norm - 1.0).abs() < 1e-5, "non-unit norm at {idx}: {norm}");
+        }
+        // pos_mode == 2 uses 1e6 theta -> slower rotation at higher frequencies
+        cfg.pos_mode = 2;
+        let (cos2, _sin2, _) = rope_tables(&cfg);
+        assert_ne!(cos0[5 * half + 3].to_bits(), cos2[5 * half + 3].to_bits());
+    }
+}
