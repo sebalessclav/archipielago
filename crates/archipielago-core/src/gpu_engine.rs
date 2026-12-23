@@ -402,6 +402,7 @@ pub struct GpuResidentEngine<'a> {
     k: Kernels,
     emb_q: ClMem, emb_s: ClMem, norm_w: ClMem, head_q: ClMem, head_s: ClMem,
     cos_tab: ClMem, sin_tab: ClMem, dummy_bias: ClMem,
+    no_rope_layers: Vec<bool>, cos_id: Option<ClMem>, sin_id: Option<ClMem>,
     layers: Vec<GpuLayer>,
     // Single-token scratch
     x: ClMem, z: ClMem,
@@ -502,6 +503,17 @@ impl<'a> GpuResidentEngine<'a> {
         let head_s = r.upload_f32(cart.tensor_f32("head.s")?)?;
         let cos_tab = r.upload_f32(&cos_v)?;
         let sin_tab = r.upload_f32(&sin_v)?;
+        let no_rope_layers: Vec<bool> = cart
+            .tensor_f32("no_rope.mask")
+            .ok()
+            .filter(|m| m.len() == cfg.n_layers)
+            .map(|m| m.iter().map(|&v| v == 0.0).collect())
+            .unwrap_or_default();
+        let (cos_id, sin_id) = if no_rope_layers.iter().any(|&b| b) {
+            (Some(r.upload_f32(&vec![1.0f32; max_w * half])?), Some(r.upload_f32(&vec![0.0f32; max_w * half])?))
+        } else {
+            (None, None)
+        };
         let dummy_bias = r.upload_f32(&[0.0f32])?;
         // Hybrid models (RG-LRU / DeltaNet / sliding-window layers) decode with `hyb_token`; their recurrent
         // state and window caches then live in one buffer, each layer's two regions 4 KiB-aligned within it.
@@ -660,7 +672,8 @@ impl<'a> GpuResidentEngine<'a> {
             tok_ring,
             device_name: rt.info.name.clone(),
             vram_mib: rt.info.vram_mib,
-            cart, k, emb_q, emb_s, norm_w, head_q, head_s, cos_tab, sin_tab, dummy_bias, layers, rt,
+            cart, k, emb_q, emb_s, norm_w, head_q, head_s, cos_tab, sin_tab, dummy_bias,
+            no_rope_layers, cos_id, sin_id, layers, rt,
         };
         if eng.rt.info.vendor.contains("NVIDIA") && std::env::var("ARCHIPIELAGO_GPU_FP32_PREFILL").is_err() {
             let (q8x, mma) = eng.gemm_q8x_selftest().unwrap_or((false, false));
@@ -1151,7 +1164,7 @@ impl<'a> GpuResidentEngine<'a> {
         {
             self.run(k.emb, &[&self.emb_q, &self.emb_s, &self.x, &tok_id, &d, &self.top_tok], d, None);
 
-            for lw in &self.layers {
+            for (li, lw) in self.layers.iter().enumerate() {
                 let norm = Some(lw.m_norm);
                 match &lw.mixer {
                     GpuMixer::RgLru { in_q, in_s, conv_w, conv_b, dt1_q, dt1_s, dt1_b, dt2_q, dt2_s, dt2_b, log_rate, out_q, out_s, h_state, c_state } => {
@@ -1203,9 +1216,15 @@ impl<'a> GpuResidentEngine<'a> {
                             Proj { bias: *k_b, ..proj(*k_q, *k_s, self.k_buf, kv_dim) },
                             Proj { bias: *v_b, ..proj(*v_q, *v_s, self.v_buf, kv_dim) },
                         ]);
+                        let is_nope = self.no_rope_layers.get(li).copied().unwrap_or(false);
+                        let (ct, st) = if is_nope {
+                            (self.cos_id.as_ref().unwrap_or(&self.cos_tab), self.sin_id.as_ref().unwrap_or(&self.sin_tab))
+                        } else {
+                            (&self.cos_tab, &self.sin_tab)
+                        };
                         self.run(
                             k.gqa_heads,
-                            &[&self.qkv, &self.cos_tab, &self.sin_tab, k_cache, v_cache, &cur_pos, &self.y_in, &n_q, &n_kv, &hd, max_ctx, &self.k_buf, &self.v_buf],
+                            &[&self.qkv, ct, st, k_cache, v_cache, &cur_pos, &self.y_in, &n_q, &n_kv, &hd, max_ctx, &self.k_buf, &self.v_buf],
                             n_q * 256,
                             Some(256),
                         );
@@ -1299,7 +1318,7 @@ impl<'a> GpuResidentEngine<'a> {
                 self.rt.write(self.b_toks, true, &tids);
                 self.run(k.emb_batch, &[&self.emb_q, &self.emb_s, &self.b_toks, &self.bx, &b, &d], b * d, None);
 
-                for lw in &self.layers {
+                for (li, lw) in self.layers.iter().enumerate() {
                     self.run_rmsnorm_batch(lw.m_norm, b);
                     match &lw.mixer {
                         GpuMixer::RgLru { in_q, in_s, conv_w, conv_b, dt1_q, dt1_s, dt1_b, dt2_q, dt2_s, dt2_b, log_rate, out_q, out_s, h_state, c_state } => {
