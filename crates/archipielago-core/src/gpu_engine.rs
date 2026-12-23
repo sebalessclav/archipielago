@@ -478,7 +478,12 @@ impl<'a> GpuResidentEngine<'a> {
         let weight_budget = if one_shape { 2 * cart.file_size() as u64 } else { cart.file_size() as u64 };
         let kv_cap = gqa_capacity(cfg, rt.info.vram_mib, weight_budget);
         let max_w = cfg.local_windows.iter().copied().max().unwrap_or(512).max(16).max(kv_cap);
-        let rope_theta = if cfg.pos_mode == 2 { 1_000_000.0f32 } else { 10_000.0f32 };
+        let rope_theta = cart
+            .tensor_f32("rope.theta")
+            .ok()
+            .and_then(|s| s.first().copied())
+            .filter(|&v| v.is_finite() && v > 0.0)
+            .unwrap_or_else(|| if cfg.pos_mode == 2 { 1_000_000.0f32 } else { 10_000.0f32 });
         let mut cos_v = vec![0.0f32; max_w * half];
         let mut sin_v = vec![0.0f32; max_w * half];
         for dist in 0..max_w {

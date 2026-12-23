@@ -207,6 +207,28 @@ def main() -> None:
         add_blob(f"{name}.q", qb)
         add_blob(f"{name}.s", sb)
 
+    rms_eps = float(cfg.get("rms_norm_eps", 1e-6))
+    no_rope_layers = cfg.get("no_rope_layers")
+    emb_mult = float(cfg.get("embedding_multiplier", 1.0))
+    res_mult = float(cfg.get("residual_multiplier", 1.0))
+    attn_mult = float(cfg.get("attention_multiplier", 0.0))
+    logits_scale = float(cfg.get("logits_scaling", 1.0))
+    if any(x != 1.0 for x in (emb_mult, res_mult, logits_scale)) or attn_mult != 0.0:
+        print(
+            f"[pack_hf] Note: custom arch scales detected "
+            f"(emb={emb_mult}, res={res_mult}, attn={attn_mult}, logits={logits_scale})"
+        )
+    if no_rope_layers:
+        print(f"[pack_hf] Note: no_rope_layers detected ({sum(1 for x in no_rope_layers if x == 0)}/{len(no_rope_layers)} NoPE layers)")
+
+    # Store optional architecture metadata tensors (100% backwards-compatible with DWC1 v2)
+    add_blob("rope.theta", struct.pack("<f", rope_theta))
+    add_blob("rms.eps", struct.pack("<f", rms_eps))
+    add_blob("arch.scales", struct.pack("<4f", emb_mult, res_mult, attn_mult, logits_scale))
+    if no_rope_layers and len(no_rope_layers) == n_layers:
+        mask_f32 = np.array([float(x) for x in no_rope_layers], dtype=np.float32)
+        add_blob("no_rope.mask", mask_f32.tobytes())
+
     emb_w = weights["model.embed_tokens.weight"]
     # Embeddings always stay INT8 row-wise (1 row lookup per token, preserves quality)
     emb_qb, emb_sb = quantize_int8_rowwise(emb_w)
@@ -216,25 +238,44 @@ def main() -> None:
     head_w = weights.get("lm_head.weight", emb_w)
     add_quant("head", head_w)
 
+    q_dim = attn_heads * head_dim
+    kv_dim = kv_heads * head_dim
+
     for i in range(n_layers):
         p = f"model.layers.{i}"
         add_f32(f"L{i}.m_norm", weights[f"{p}.input_layernorm.weight"])
-        add_quant(f"L{i}.q", weights[f"{p}.self_attn.q_proj.weight"])
-        if f"{p}.self_attn.q_proj.bias" in weights:
-            add_f32(f"L{i}.q.b", weights[f"{p}.self_attn.q_proj.bias"])
-        add_quant(f"L{i}.k", weights[f"{p}.self_attn.k_proj.weight"])
-        if f"{p}.self_attn.k_proj.bias" in weights:
-            add_f32(f"L{i}.k.b", weights[f"{p}.self_attn.k_proj.bias"])
-        add_quant(f"L{i}.v", weights[f"{p}.self_attn.v_proj.weight"])
-        if f"{p}.self_attn.v_proj.bias" in weights:
-            add_f32(f"L{i}.v.b", weights[f"{p}.self_attn.v_proj.bias"])
+        if f"{p}.self_attn.qkv_proj.weight" in weights:
+            qkv = weights[f"{p}.self_attn.qkv_proj.weight"]
+            qw, kw, vw = torch.split(qkv, [q_dim, kv_dim, kv_dim], dim=0)
+            add_quant(f"L{i}.q", qw)
+            add_quant(f"L{i}.k", kw)
+            add_quant(f"L{i}.v", vw)
+            if f"{p}.self_attn.qkv_proj.bias" in weights:
+                qkv_b = weights[f"{p}.self_attn.qkv_proj.bias"]
+                qb, kb, vb = torch.split(qkv_b, [q_dim, kv_dim, kv_dim], dim=0)
+                add_f32(f"L{i}.q.b", qb)
+                add_f32(f"L{i}.k.b", kb)
+                add_f32(f"L{i}.v.b", vb)
+        else:
+            add_quant(f"L{i}.q", weights[f"{p}.self_attn.q_proj.weight"])
+            if f"{p}.self_attn.q_proj.bias" in weights:
+                add_f32(f"L{i}.q.b", weights[f"{p}.self_attn.q_proj.bias"])
+            add_quant(f"L{i}.k", weights[f"{p}.self_attn.k_proj.weight"])
+            if f"{p}.self_attn.k_proj.bias" in weights:
+                add_f32(f"L{i}.k.b", weights[f"{p}.self_attn.k_proj.bias"])
+            add_quant(f"L{i}.v", weights[f"{p}.self_attn.v_proj.weight"])
+            if f"{p}.self_attn.v_proj.bias" in weights:
+                add_f32(f"L{i}.v.b", weights[f"{p}.self_attn.v_proj.bias"])
         add_quant(f"L{i}.out", weights[f"{p}.self_attn.o_proj.weight"])
         add_f32(f"L{i}.f_norm", weights[f"{p}.post_attention_layernorm.weight"])
 
-        gate_w = weights[f"{p}.mlp.gate_proj.weight"]
-        up_w = weights[f"{p}.mlp.up_proj.weight"]
-        sh_up = torch.cat([gate_w, up_w], dim=0)
-        add_quant(f"L{i}.sh_up", sh_up)
+        if f"{p}.mlp.gate_up_proj.weight" in weights:
+            add_quant(f"L{i}.sh_up", weights[f"{p}.mlp.gate_up_proj.weight"])
+        else:
+            gate_w = weights[f"{p}.mlp.gate_proj.weight"]
+            up_w = weights[f"{p}.mlp.up_proj.weight"]
+            sh_up = torch.cat([gate_w, up_w], dim=0)
+            add_quant(f"L{i}.sh_up", sh_up)
         add_quant(f"L{i}.sh_dn", weights[f"{p}.mlp.down_proj.weight"])
 
     tok_bytes = build_tok1_bytes(model_dir / "tokenizer.json", vocab_size)
