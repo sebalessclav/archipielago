@@ -1379,14 +1379,20 @@ impl<'a> GpuResidentEngine<'a> {
                                 self.run_gemm(*k_q, *k_s, *k_b, false, self.bz, self.bk, kv_dim, b, d, false);
                                 self.run_gemm(*v_q, *v_s, *v_b, false, self.bz, self.bv, kv_dim, b, d, false);
                             }
+                            let is_nope = self.no_rope_layers.get(li).copied().unwrap_or(false);
+                            let (ct, st) = if is_nope {
+                                (self.cos_id.as_ref().unwrap_or(&self.cos_tab), self.sin_id.as_ref().unwrap_or(&self.sin_tab))
+                            } else {
+                                (&self.cos_tab, &self.sin_tab)
+                            };
                             self.run(
                                 k.gqa_kv_batch,
-                                &[&self.bk, &self.bv, &self.cos_tab, &self.sin_tab, k_cache, v_cache, &pos0, &b, &n_kv, &hd, max_ctx],
+                                &[&self.bk, &self.bv, ct, st, k_cache, v_cache, &pos0, &b, &n_kv, &hd, max_ctx],
                                 b * kv_dim,
                                 None,
                             );
                             let args: [&dyn KernelArg; 15] =
-                                [&self.bq, &self.cos_tab, &self.sin_tab, k_cache, v_cache, &pos0, &b, &self.by_in, &n_q, &n_kv, &hd, max_ctx, &self.bxq, &self.bxs, &attn_q8];
+                                [&self.bq, ct, st, k_cache, v_cache, &pos0, &b, &self.by_in, &n_q, &n_kv, &hd, max_ctx, &self.bxq, &self.bxs, &attn_q8];
                             // Tiled flash attention (16 queries share each K/V tile) when the head size allows it.
                             let _ = if hd == 64 && self.rt.info.vendor.contains("NVIDIA") && std::env::var("ARCHIPIELAGO_ATTN_FP32").map_or(true, |v| v != "1") {
                                 // Tensor-core flash attention (FP16 Q, K, V and P; FP32 sums).
